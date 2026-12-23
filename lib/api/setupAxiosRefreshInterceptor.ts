@@ -27,21 +27,66 @@ export function shouldAttemptTokenRefresh(
   )
 }
 
+const REFRESH_LOCK_NAME = "nutrisync-auth-refresh"
+const LAST_REFRESH_STORAGE_KEY = "nutrisync_last_refresh_at"
+const RECENT_CROSS_TAB_REFRESH_WINDOW_MS = 5_000
+
 let inFlightRefreshPromise: Promise<boolean> | null = null
 let interceptorInstalled = false
+
+function readLastCrossTabRefreshTimestamp(): number {
+  try {
+    const raw = window.localStorage.getItem(LAST_REFRESH_STORAGE_KEY)
+    const parsed = raw ? Number(raw) : 0
+    return Number.isFinite(parsed) ? parsed : 0
+  } catch {
+    return 0
+  }
+}
+
+function recordCrossTabRefreshTimestamp(timestampMs: number): void {
+  try {
+    window.localStorage.setItem(LAST_REFRESH_STORAGE_KEY, String(timestampMs))
+  } catch {
+    // Ignore storage quota or private-mode access errors.
+  }
+}
+
+async function performCoordinatedTokenRefresh(startedAtMs: number): Promise<boolean> {
+  const runRefresh = async (): Promise<boolean> => {
+    // If another tab completed a refresh while this tab waited for the lock, reuse those fresh cookies.
+    const lastRefreshAt = readLastCrossTabRefreshTimestamp()
+    if (
+      lastRefreshAt >= startedAtMs ||
+      Date.now() - lastRefreshAt < RECENT_CROSS_TAB_REFRESH_WINDOW_MS
+    ) {
+      return true
+    }
+
+    try {
+      await axios.post("/api/auth/refresh", {}, { withCredentials: true })
+      recordCrossTabRefreshTimestamp(Date.now())
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  if (typeof navigator !== "undefined" && navigator.locks?.request) {
+    return navigator.locks.request(REFRESH_LOCK_NAME, runRefresh)
+  }
+  return runRefresh()
+}
 
 function executeSingleFlightRefresh(): Promise<boolean> {
   if (inFlightRefreshPromise) {
     return inFlightRefreshPromise
   }
 
-  inFlightRefreshPromise = axios
-    .post("/api/auth/refresh", {}, { withCredentials: true })
-    .then(() => true)
-    .catch(() => false)
-    .finally(() => {
-      inFlightRefreshPromise = null
-    })
+  const startedAtMs = Date.now()
+  inFlightRefreshPromise = performCoordinatedTokenRefresh(startedAtMs).finally(() => {
+    inFlightRefreshPromise = null
+  })
 
   return inFlightRefreshPromise
 }

@@ -6,15 +6,14 @@ and compacts unbounded historical arrays into 7-day and 30-day statistical summa
 so raw time-series arrays are never injected directly into LLM prompts.
 """
 
-from datetime import datetime, timedelta, timezone
 import math
-from typing import Optional
+from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 import pandas as pd
-
 from schemas.analysis_schemas import (
     AnonymizedActivityHistoryPoint,
+    AnonymizedNutritionSummary,
     AnonymizedUserMetrics,
     AnonymizedWeightHistoryPoint,
     WellnessCalculationResult,
@@ -83,7 +82,7 @@ def map_activity_level_to_rank(activity_level: str) -> float:
     return 2.0
 
 
-def _parse_iso_timestamp_utc(timestamp_text: str) -> Optional[datetime]:
+def _parse_iso_timestamp_utc(timestamp_text: str) -> datetime | None:
     """Parses an ISO-8601 timestamp string into a UTC-aware datetime, returning None on failure."""
     cleaned = timestamp_text.strip()
     if not cleaned:
@@ -95,8 +94,8 @@ def _parse_iso_timestamp_utc(timestamp_text: str) -> Optional[datetime]:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def count_recent_weekly_activity_sessions(
@@ -106,14 +105,14 @@ def count_recent_weekly_activity_sessions(
     if not activity_history:
         return 0, 0
 
-    reference_time = datetime.now(timezone.utc)
-    parsed_entries: list[tuple[Optional[datetime], int]] = []
+    reference_time = datetime.now(UTC)
+    parsed_entries: list[tuple[datetime | None, int]] = []
 
     for entry in activity_history:
         parsed_time = _parse_iso_timestamp_utc(entry.recorded_at)
         if parsed_time is not None and parsed_time > reference_time:
             reference_time = parsed_time
-        duration = entry.duration_minutes if entry.duration_minutes > 0 else 0
+        duration = max(0, entry.duration_minutes)
         parsed_entries.append((parsed_time, duration))
 
     seven_days_ago = reference_time - timedelta(days=7)
@@ -193,25 +192,74 @@ def calculate_habits_component_score(sleep_hours: float, water_liters: float) ->
     return clamp_score_to_hundred_scale(sleep_score + hydration_score)
 
 
+def calculate_nutrition_component_score(
+    nutrition_summary: AnonymizedNutritionSummary | None,
+) -> float | None:
+    """Scores calorie and macro adherence on [0.0, 100.0], returning None when nutrition data is unavailable."""
+    if nutrition_summary is None:
+        return None
+    if nutrition_summary.logged_days <= 0 or nutrition_summary.calorie_target <= 0:
+        return None
+
+    deviation_ratio = abs(nutrition_summary.average_calories - nutrition_summary.calorie_target) / nutrition_summary.calorie_target
+    if deviation_ratio <= 0.10:
+        calorie_score = 100.0
+    else:
+        calorie_score = max(0.0, 100.0 - ((deviation_ratio - 0.10) * 200.0))
+
+    macro_item_scores: list[float] = []
+    macro_pairs = [
+        (nutrition_summary.average_protein, nutrition_summary.protein_target),
+        (nutrition_summary.average_carbs, nutrition_summary.carbs_target),
+        (nutrition_summary.average_fats, nutrition_summary.fats_target),
+    ]
+    for actual_macro, target_macro in macro_pairs:
+        if target_macro > 0:
+            macro_deviation = abs(actual_macro - target_macro) / target_macro
+            macro_item_scores.append(clamp_score_to_hundred_scale(100.0 - (macro_deviation * 100.0)))
+
+    macro_score = sum(macro_item_scores) / len(macro_item_scores) if macro_item_scores else 100.0
+
+    return clamp_score_to_hundred_scale((calorie_score * 0.6) + (macro_score * 0.4))
+
+
 def calculate_composite_wellness_score(
     bmi_score: float,
     activity_score: float,
     progress_score: float,
     habits_score: float,
+    nutrition_score: float | None = None,
 ) -> float:
-    """Computes the weighted composite Wellness Score clamped to [0.0, 100.0]."""
+    """Computes the weighted composite Wellness Score (4-pillar or ADR-0006 5-pillar) clamped to [0.0, 100.0]."""
     clamped_bmi = clamp_score_to_hundred_scale(bmi_score)
     clamped_activity = clamp_score_to_hundred_scale(activity_score)
     clamped_progress = clamp_score_to_hundred_scale(progress_score)
     clamped_habits = clamp_score_to_hundred_scale(habits_score)
 
-    weighted_sum = (
-        (clamped_bmi * 0.3)
-        + (clamped_activity * 0.3)
-        + (clamped_progress * 0.2)
-        + (clamped_habits * 0.2)
-    )
+    if nutrition_score is None:
+        weighted_sum = (
+            (clamped_bmi * 0.3)
+            + (clamped_activity * 0.3)
+            + (clamped_progress * 0.2)
+            + (clamped_habits * 0.2)
+        )
+    else:
+        clamped_nutrition = clamp_score_to_hundred_scale(nutrition_score)
+        weighted_sum = (
+            (clamped_bmi * 0.25)
+            + (clamped_activity * 0.25)
+            + (clamped_progress * 0.15)
+            + (clamped_habits * 0.15)
+            + (clamped_nutrition * 0.20)
+        )
     return clamp_score_to_hundred_scale(weighted_sum)
+
+
+def format_workout_summary(activity_count: int) -> str:
+    """Builds the singular/plural workout-count fragment used in the weekly activity milestone."""
+    if activity_count == 1:
+        return "1 workout logged"
+    return f"{activity_count} workouts logged"
 
 
 def build_wellness_milestones(
@@ -224,22 +272,31 @@ def build_wellness_milestones(
     sleep_hours: float,
     water_liters: float,
     habits_score: float,
+    activity_streak_days: int,
 ) -> list[WellnessMilestone]:
-    """Builds the 3 deterministic wellness milestones matching Go's WellnessCalculationResult."""
+    """Builds deterministic wellness milestones matching Go's WellnessCalculationResult."""
     weight_progress_pct = round(weight_progress_fraction * 100.0, 2)
-    completed_five_pct_steps = int(math.floor(weight_progress_pct / 5.0))
+    completed_five_pct_steps = math.floor(weight_progress_pct / 5.0)
     next_five_pct_target = min((completed_five_pct_steps + 1) * 5, 100)
+
+    weight_milestone_title = f"Weight Goal Progress ({completed_five_pct_steps * 5}% Step)"
+    weight_milestone_description = (
+        f"Currently {current_weight_kg:.1f} kg toward your {target_weight_kg:.1f} kg goal "
+        f"({weight_progress_pct:.0f}% complete; next 5% milestone at {next_five_pct_target}%)."
+    )
+    if weight_progress_pct >= 100.0:
+        weight_milestone_title = "Target Weight Reached"
+        weight_milestone_description = (
+            f"You're at your {target_weight_kg:.1f} kg goal weight! "
+            "Keep up your routine to maintain it."
+        )
 
     return [
         WellnessMilestone(
             id="weight-5pct-step",
             category="weight",
-            title=f"Weight Goal Progress ({completed_five_pct_steps * 5}% Step)",
-            description=(
-                f"Progressed {weight_progress_pct:.1f}% toward target weight "
-                f"({current_weight_kg:.1f} kg -> {target_weight_kg:.1f} kg; "
-                f"next 5% milestone at {next_five_pct_target}%)."
-            ),
+            title=weight_milestone_title,
+            description=weight_milestone_description,
             achieved=(completed_five_pct_steps >= 1) or (weight_progress_pct >= 100.0),
             progress_pct=weight_progress_pct,
         ),
@@ -248,8 +305,8 @@ def build_wellness_milestones(
             category="activity",
             title="Weekly Activity Consistency",
             description=(
-                f"Active {effective_active_days:.0f} of {target_days} target weekly days "
-                f"({total_logged_activities} logged sessions)."
+                f"{effective_active_days:.0f} of {target_days} target active days this week "
+                f"({format_workout_summary(total_logged_activities)})."
             ),
             achieved=int(effective_active_days) >= target_days,
             progress_pct=clamp_score_to_hundred_scale((effective_active_days / float(target_days)) * 100.0),
@@ -258,11 +315,44 @@ def build_wellness_milestones(
             id="daily-habits-consistency",
             category="habits",
             title="Sleep & Hydration Balance",
-            description=f"Logging {sleep_hours:.1f} hrs sleep and {water_liters:.1f} L water daily.",
+            description=(
+                f"Profile baseline: {sleep_hours:.1f} hrs sleep & {water_liters:.1f} L water/day "
+                "(target: 7+ hrs & 2+ L — edit in Profile)."
+            ),
             achieved=(sleep_hours >= 7.0) and (water_liters >= 2.0),
             progress_pct=habits_score,
         ),
+        WellnessMilestone(
+            id="activity-habit-streak",
+            category="habits",
+            title="Movement Habit Streak",
+            description=(
+                f"Longest streak: {activity_streak_days} consecutive active days. "
+                "Reach 7 days for the weekly streak milestone."
+            ),
+            achieved=activity_streak_days >= 3,
+            progress_pct=clamp_score_to_hundred_scale((float(activity_streak_days) / 7.0) * 100.0),
+        ),
     ]
+
+
+def calculate_longest_activity_day_streak(activity_history: list[AnonymizedActivityHistoryPoint]) -> int:
+    """Returns the longest run of distinct consecutive UTC calendar days with logged activity."""
+    active_days: set[date] = set()
+    for entry in activity_history:
+        parsed = pd.to_datetime(entry.recorded_at, utc=True, errors="coerce")
+        if not pd.isna(parsed):
+            active_days.add(parsed.date())
+
+    longest = 0
+    for day in active_days:
+        if day - timedelta(days=1) in active_days:
+            continue
+        streak = 1
+        while day + timedelta(days=streak) in active_days:
+            streak += 1
+        longest = max(longest, streak)
+    return longest
 
 
 def calculate_deterministic_wellness_and_milestones(
@@ -316,11 +406,14 @@ def calculate_deterministic_wellness_and_milestones(
         water_liters=current_state.water_liters,
     )
 
+    nutrition_score = calculate_nutrition_component_score(user_metrics.nutrition_summary)
+
     wellness_score = calculate_composite_wellness_score(
         bmi_score=bmi_score,
         activity_score=activity_score,
         progress_score=progress_score,
         habits_score=habits_score,
+        nutrition_score=nutrition_score,
     )
 
     milestones = build_wellness_milestones(
@@ -333,6 +426,7 @@ def calculate_deterministic_wellness_and_milestones(
         sleep_hours=current_state.sleep_hours,
         water_liters=current_state.water_liters,
         habits_score=habits_score,
+        activity_streak_days=calculate_longest_activity_day_streak(activity_history),
     )
 
     return WellnessCalculationResult(
@@ -343,6 +437,7 @@ def calculate_deterministic_wellness_and_milestones(
         activity_score=activity_score,
         progress_score=progress_score,
         habits_score=habits_score,
+        nutrition_score=nutrition_score,
         milestones=milestones,
     )
 
@@ -407,7 +502,7 @@ def compact_historical_metrics_for_ai_context(
             avg_30d, delta_30d, slope_30d = _summarize_weight_window(window_30d_df)
 
             weight_summary = {
-                "total_entries": int(len(weight_df)),
+                "total_entries": len(weight_df),
                 "latest_kg": round(float(weight_df["weight_kg"].iloc[-1]), 2),
                 "avg_7d_kg": avg_7d,
                 "avg_30d_kg": avg_30d,
@@ -449,11 +544,11 @@ def compact_historical_metrics_for_ai_context(
             act_7d_df = activity_df[activity_df["recorded_at"] >= (latest_activity_time - pd.Timedelta(days=7))]
             act_30d_df = activity_df[activity_df["recorded_at"] >= (latest_activity_time - pd.Timedelta(days=30))]
 
-            sessions_7d = int(len(act_7d_df))
+            sessions_7d = len(act_7d_df)
             minutes_7d = int(act_7d_df["duration_minutes"].sum()) if sessions_7d > 0 else 0
             avg_7d_min = round(float(minutes_7d / sessions_7d), 2) if sessions_7d > 0 else 0.0
 
-            sessions_30d = int(len(act_30d_df))
+            sessions_30d = len(act_30d_df)
             minutes_30d = int(act_30d_df["duration_minutes"].sum()) if sessions_30d > 0 else 0
             avg_30d_min = round(float(minutes_30d / sessions_30d), 2) if sessions_30d > 0 else 0.0
 
@@ -461,7 +556,7 @@ def compact_historical_metrics_for_ai_context(
             dominant_intensity = str(activity_df["intensity"].mode().iloc[0])
 
             activity_summary = {
-                "total_entries": int(len(activity_df)),
+                "total_entries": len(activity_df),
                 "sessions_7d": sessions_7d,
                 "minutes_7d": minutes_7d,
                 "avg_duration_7d_min": avg_7d_min,

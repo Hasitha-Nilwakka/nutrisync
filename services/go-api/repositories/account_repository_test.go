@@ -20,10 +20,10 @@ func TestNewGormAccountRepositoryValidatesDatabaseConnection(testingInstance *te
 		testingInstance.Fatalf("expected NewGormAccountRepository to succeed, got: %v", initErr)
 	}
 
-	var repositoryInterface AccountRepository = repository
-	if repositoryInterface == nil {
+	if repository == nil {
 		testingInstance.Fatal("expected non-nil AccountRepository")
 	}
+	var _ AccountRepository = repository
 }
 
 // TestGormAccountRepositoryMethodsValidationAndDryRunExecution verifies FindAccountByProviderAndID,

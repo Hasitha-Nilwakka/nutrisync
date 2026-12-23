@@ -19,10 +19,26 @@ import (
 )
 
 const (
-	accessTokenLifetimeDuration     = 15 * time.Minute
-	refreshTokenLifetimeDuration    = 7 * 24 * time.Hour
-	twoFactorTicketLifetimeDuration = 5 * time.Minute
+	accessTokenLifetimeDuration      = 15 * time.Minute
+	sessionInactivityTimeoutDuration = 60 * time.Minute
+	refreshTokenLifetimeDuration     = 7 * 24 * time.Hour
+	twoFactorTicketLifetimeDuration  = 5 * time.Minute
 )
+
+func isSessionActiveAt(sessionRecord *models.Session, currentTimeUTC time.Time) bool {
+	if sessionRecord == nil || sessionRecord.Revoked || !currentTimeUTC.Before(sessionRecord.ExpiresAt) {
+		return false
+	}
+	lastActivityAt := sessionRecord.LastActivityAt
+	if lastActivityAt.IsZero() {
+		lastActivityAt = sessionRecord.UpdatedAt
+	}
+	if lastActivityAt.IsZero() {
+		lastActivityAt = sessionRecord.CreatedAt
+	}
+	// Legacy/test rows without activity timestamps remain valid until first touch.
+	return lastActivityAt.IsZero() || currentTimeUTC.Sub(lastActivityAt) <= sessionInactivityTimeoutDuration
+}
 
 // UserLoginRequestPayload represents the JSON body accepted by POST /api/auth/login.
 type UserLoginRequestPayload struct {
@@ -266,12 +282,13 @@ func (handler *UserSessionHandler) HandleUserLoginRequest(responseWriter http.Re
 	}
 
 	sessionRecord := &models.Session{
-		ID:        sessionID,
-		UserID:    userRecord.ID,
-		UserAgent: userAgentPointer,
-		IPAddress: extractClientIPAddress(request),
-		Revoked:   false,
-		ExpiresAt: expirationTimeUTC,
+		ID:             sessionID,
+		UserID:         userRecord.ID,
+		UserAgent:      userAgentPointer,
+		IPAddress:      extractClientIPAddress(request),
+		Revoked:        false,
+		LastActivityAt: currentTimeUTC,
+		ExpiresAt:      expirationTimeUTC,
 	}
 
 	initialRefreshToken := &models.RefreshToken{
@@ -374,7 +391,7 @@ func (handler *UserSessionHandler) HandleRefreshTokenRotationRequest(responseWri
 	}
 
 	currentTimeUTC := time.Now().UTC()
-	if currentTimeUTC.After(storedToken.ExpiresAt) || storedToken.Session.Revoked || currentTimeUTC.After(storedToken.Session.ExpiresAt) {
+	if currentTimeUTC.After(storedToken.ExpiresAt) || !isSessionActiveAt(&storedToken.Session, currentTimeUTC) {
 		auth.ClearAuthenticationCookies(responseWriter, handler.isProduction)
 		WriteJSONResponse(responseWriter, http.StatusUnauthorized, MessageOnlyResponsePayload{
 			Message: "session expired or revoked",
@@ -413,6 +430,9 @@ func (handler *UserSessionHandler) HandleRefreshTokenRotationRequest(responseWri
 		})
 		return
 	}
+	// Activity is already touched atomically inside RotateRefreshTokenInTransaction;
+	// keep a best-effort touch here for non-GORM repositories without stranding the rotated cookie.
+	_ = handler.sessionRepository.TouchSessionActivity(request.Context(), storedToken.SessionID, currentTimeUTC)
 
 	newAccessToken, accessTokenError := auth.GenerateSignedAccessToken(
 		storedToken.Session.UserID,
@@ -494,11 +514,14 @@ func (handler *UserSessionHandler) HandleVerifyActiveSessionRequest(responseWrit
 	if lookupError != nil ||
 		sessionRecord == nil ||
 		sessionRecord.UserID != claims.Subject ||
-		sessionRecord.Revoked ||
-		!currentTimeUTC.Before(sessionRecord.ExpiresAt) {
+		!isSessionActiveAt(sessionRecord, currentTimeUTC) {
 		WriteJSONResponse(responseWriter, http.StatusUnauthorized, MessageOnlyResponsePayload{
 			Message: "unauthorized",
 		})
+		return
+	}
+	if touchError := handler.sessionRepository.TouchSessionActivity(request.Context(), sessionRecord.ID, currentTimeUTC); touchError != nil {
+		WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{Message: "internal server error"})
 		return
 	}
 
@@ -553,13 +576,16 @@ func (handler *UserSessionHandler) HandleUserGDPRConsentRequest(responseWriter h
 	if lookupError != nil ||
 		sessionRecord == nil ||
 		sessionRecord.UserID != claims.Subject ||
-		sessionRecord.Revoked ||
-		!currentTimeUTC.Before(sessionRecord.ExpiresAt) {
+		!isSessionActiveAt(sessionRecord, currentTimeUTC) {
 		WriteJSONResponse(responseWriter, http.StatusUnauthorized, StandardAPIResponsePayload{
 			Type:    "error",
 			Title:   "Unauthorized",
 			Message: "Authentication required",
 		})
+		return
+	}
+	if touchError := handler.sessionRepository.TouchSessionActivity(request.Context(), sessionRecord.ID, currentTimeUTC); touchError != nil {
+		WriteJSONResponse(responseWriter, http.StatusInternalServerError, StandardAPIResponsePayload{Type: "error", Title: "Consent error", Message: "Failed to update session activity"})
 		return
 	}
 
@@ -649,8 +675,7 @@ func (handler *UserSessionHandler) HandleDeleteAuthenticatedUserAccountRequest(
 	if lookupError != nil ||
 		sessionRecord == nil ||
 		sessionRecord.UserID != claims.Subject ||
-		sessionRecord.Revoked ||
-		!currentTimeUTC.Before(sessionRecord.ExpiresAt) {
+		!isSessionActiveAt(sessionRecord, currentTimeUTC) {
 		WriteJSONResponse(responseWriter, http.StatusUnauthorized, StandardAPIResponsePayload{
 			Type:    "error",
 			Title:   "Unauthorized",

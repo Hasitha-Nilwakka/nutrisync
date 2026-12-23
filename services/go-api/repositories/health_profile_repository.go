@@ -9,6 +9,7 @@ import (
 
 	"gorm.io/gorm"
 	"nutrysync/go-api/models"
+	"nutrysync/go-api/security"
 )
 
 // ErrDuplicateActivityTimestamp is returned when an ActivityEntry with the same UserID and RecordedAt already exists.
@@ -19,10 +20,15 @@ var ErrDuplicateActivityTimestamp = errors.New("duplicate activity entry for the
 type HealthProfileRepository interface {
 	FindHealthProfileByUserID(ctx context.Context, userID string) (*models.HealthProfile, error)
 	UpsertHealthProfileWithWeightEntry(ctx context.Context, profile *models.HealthProfile, weightEntry *models.WeightEntry) error
+	UpdateHealthProfileDietaryPreferencesAndRestrictionsForUser(ctx context.Context, userID string, dietaryPreferencesJSON string, dietaryRestrictionsJSON string) error
 	CreateWeightEntry(ctx context.Context, entry *models.WeightEntry) error
 	ListWeightEntriesByUserID(ctx context.Context, userID string) ([]models.WeightEntry, error)
+	UpdateWeightEntryForUser(ctx context.Context, userID string, entryID string, updated *models.WeightEntry) (*models.WeightEntry, error)
+	DeleteWeightEntryForUser(ctx context.Context, userID string, entryID string) (bool, error)
 	CreateActivityEntry(ctx context.Context, entry *models.ActivityEntry) error
 	ListActivityEntriesByUserID(ctx context.Context, userID string) ([]models.ActivityEntry, error)
+	UpdateActivityEntryForUser(ctx context.Context, userID string, entryID string, updated *models.ActivityEntry) (*models.ActivityEntry, error)
+	DeleteActivityEntryForUser(ctx context.Context, userID string, entryID string) (bool, error)
 	CreateWellnessSnapshot(ctx context.Context, snapshot *models.WellnessSnapshot) error
 	ListWellnessSnapshotsByUserID(ctx context.Context, userID string) ([]models.WellnessSnapshot, error)
 	CreateAIInsightRecord(ctx context.Context, record *models.AIInsightRecord) error
@@ -113,6 +119,25 @@ func (repository *GormHealthProfileRepository) UpsertHealthProfileWithWeightEntr
 			if profile.BaselineWeightKg <= 0 && existingProfile.BaselineWeightKg > 0 {
 				profile.BaselineWeightKg = existingProfile.BaselineWeightKg
 			}
+			exerciseTypesJSON := profile.ExerciseTypesJSON
+			dietaryPreferencesJSON := profile.DietaryPreferencesJSON
+			dietaryRestrictionsJSON := profile.DietaryRestrictionsJSON
+			medicalConditions := profile.MedicalConditions
+			if security.EncryptionEnabled() {
+				var encryptionError error
+				if exerciseTypesJSON, encryptionError = security.EncryptString(exerciseTypesJSON); encryptionError != nil {
+					return encryptionError
+				}
+				if dietaryPreferencesJSON, encryptionError = security.EncryptString(dietaryPreferencesJSON); encryptionError != nil {
+					return encryptionError
+				}
+				if dietaryRestrictionsJSON, encryptionError = security.EncryptString(dietaryRestrictionsJSON); encryptionError != nil {
+					return encryptionError
+				}
+				if medicalConditions, encryptionError = security.EncryptString(medicalConditions); encryptionError != nil {
+					return encryptionError
+				}
+			}
 
 			profileUpdates := map[string]any{
 				"age":                       profile.Age,
@@ -129,7 +154,7 @@ func (repository *GormHealthProfileRepository) UpsertHealthProfileWithWeightEntr
 				"target_activity_level":     profile.TargetActivityLevel,
 				"target_weekly_days":        profile.TargetWeeklyDays,
 				"weekly_activity_days":      profile.WeeklyActivityDays,
-				"exercise_types_json":       profile.ExerciseTypesJSON,
+				"exercise_types_json":       exerciseTypesJSON,
 				"session_duration":          profile.SessionDuration,
 				"fitness_level":             profile.FitnessLevel,
 				"preferred_environment":     profile.PreferredEnvironment,
@@ -137,9 +162,9 @@ func (repository *GormHealthProfileRepository) UpsertHealthProfileWithWeightEntr
 				"endurance_minutes":         profile.EnduranceMinutes,
 				"pushups_count":             profile.PushupsCount,
 				"squats_count":              profile.SquatsCount,
-				"dietary_preferences_json":  profile.DietaryPreferencesJSON,
-				"dietary_restrictions_json": profile.DietaryRestrictionsJSON,
-				"medical_conditions":        profile.MedicalConditions,
+				"dietary_preferences_json":  dietaryPreferencesJSON,
+				"dietary_restrictions_json": dietaryRestrictionsJSON,
+				"medical_conditions":        medicalConditions,
 				"sleep_hours":               profile.SleepHours,
 				"water_liters":              profile.WaterLiters,
 				"allow_ai_processing":       profile.AllowAIProcessing,
@@ -209,6 +234,152 @@ func (repository *GormHealthProfileRepository) ListWeightEntriesByUserID(
 	return entries, nil
 }
 
+// UpdateWeightEntryForUser updates a WeightEntry owned by userID, returning (nil, nil) when no matching row exists.
+func (repository *GormHealthProfileRepository) UpdateWeightEntryForUser(
+	ctx context.Context,
+	userID string,
+	entryID string,
+	updated *models.WeightEntry,
+) (*models.WeightEntry, error) {
+	if repository == nil || repository.databaseConnection == nil {
+		return nil, errors.New("database connection must not be nil")
+	}
+	if updated == nil {
+		return nil, errors.New("weight entry must not be nil")
+	}
+	if validationError := validateNonBlankRepositoryValue(userID, "user ID"); validationError != nil {
+		return nil, validationError
+	}
+	if validationError := validateNonBlankRepositoryValue(entryID, "weight entry ID"); validationError != nil {
+		return nil, validationError
+	}
+	if updated.RecordedAt.IsZero() {
+		return nil, errors.New("weight entry recordedAt timestamp is required")
+	}
+
+	trimmedUserID := strings.TrimSpace(userID)
+	trimmedEntryID := strings.TrimSpace(entryID)
+
+	var existingEntry models.WeightEntry
+	lookupResult := repository.databaseConnection.WithContext(ctx).
+		Where("id = ? AND user_id = ?", trimmedEntryID, trimmedUserID).
+		First(&existingEntry)
+	if lookupResult.Error != nil {
+		if errors.Is(lookupResult.Error, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, lookupResult.Error
+	}
+	if strings.TrimSpace(existingEntry.ID) == "" {
+		return nil, nil
+	}
+
+	updateResult := repository.databaseConnection.WithContext(ctx).
+		Model(&models.WeightEntry{}).
+		Where("id = ? AND user_id = ?", existingEntry.ID, trimmedUserID).
+		Updates(map[string]any{
+			"weight_kg":   updated.WeightKg,
+			"raw_value":   updated.RawValue,
+			"raw_unit":    updated.RawUnit,
+			"recorded_at": updated.RecordedAt.UTC(),
+		})
+	if updateResult.Error != nil {
+		return nil, updateResult.Error
+	}
+	if updateResult.RowsAffected == 0 {
+		return nil, nil
+	}
+
+	existingEntry.WeightKg = updated.WeightKg
+	existingEntry.RawValue = updated.RawValue
+	existingEntry.RawUnit = updated.RawUnit
+	existingEntry.RecordedAt = updated.RecordedAt.UTC()
+	return &existingEntry, nil
+}
+
+// DeleteWeightEntryForUser deletes a WeightEntry owned by userID, returning false when no row matched.
+func (repository *GormHealthProfileRepository) DeleteWeightEntryForUser(
+	ctx context.Context,
+	userID string,
+	entryID string,
+) (bool, error) {
+	if repository == nil || repository.databaseConnection == nil {
+		return false, errors.New("database connection must not be nil")
+	}
+	if validationError := validateNonBlankRepositoryValue(userID, "user ID"); validationError != nil {
+		return false, validationError
+	}
+	if validationError := validateNonBlankRepositoryValue(entryID, "weight entry ID"); validationError != nil {
+		return false, validationError
+	}
+
+	deleteResult := repository.databaseConnection.WithContext(ctx).
+		Where("id = ? AND user_id = ?", strings.TrimSpace(entryID), strings.TrimSpace(userID)).
+		Delete(&models.WeightEntry{})
+	if deleteResult.Error != nil {
+		return false, deleteResult.Error
+	}
+	return deleteResult.RowsAffected > 0, nil
+}
+
+// UpdateHealthProfileDietaryPreferencesAndRestrictionsForUser updates only the dietary preferences and restrictions
+// JSON columns on the user's HealthProfile without creating a WeightEntry.
+func (repository *GormHealthProfileRepository) UpdateHealthProfileDietaryPreferencesAndRestrictionsForUser(
+	ctx context.Context,
+	userID string,
+	dietaryPreferencesJSON string,
+	dietaryRestrictionsJSON string,
+) error {
+	if repository == nil || repository.databaseConnection == nil {
+		return errors.New("database connection must not be nil")
+	}
+	if validationError := validateNonBlankRepositoryValue(userID, "user ID"); validationError != nil {
+		return validationError
+	}
+
+	encryptedDietaryPreferencesJSON := dietaryPreferencesJSON
+	encryptedDietaryRestrictionsJSON := dietaryRestrictionsJSON
+	if security.EncryptionEnabled() {
+		var encryptionError error
+		if encryptedDietaryPreferencesJSON, encryptionError = security.EncryptString(dietaryPreferencesJSON); encryptionError != nil {
+			return encryptionError
+		}
+		if encryptedDietaryRestrictionsJSON, encryptionError = security.EncryptString(dietaryRestrictionsJSON); encryptionError != nil {
+			return encryptionError
+		}
+	}
+
+	return repository.databaseConnection.WithContext(ctx).
+		Model(&models.HealthProfile{}).
+		Where("user_id = ?", strings.TrimSpace(userID)).
+		Updates(map[string]any{
+			"dietary_preferences_json":  encryptedDietaryPreferencesJSON,
+			"dietary_restrictions_json": encryptedDietaryRestrictionsJSON,
+		}).Error
+}
+
+// UpdateHealthProfileCurrentWeightForUser updates only current_weight_kg on the user's HealthProfile.
+func (repository *GormHealthProfileRepository) UpdateHealthProfileCurrentWeightForUser(
+	ctx context.Context,
+	userID string,
+	currentWeightKg float64,
+) error {
+	if repository == nil || repository.databaseConnection == nil {
+		return errors.New("database connection must not be nil")
+	}
+	if validationError := validateNonBlankRepositoryValue(userID, "user ID"); validationError != nil {
+		return validationError
+	}
+	if currentWeightKg <= 0 {
+		return errors.New("current weight in kilograms must be positive")
+	}
+
+	return repository.databaseConnection.WithContext(ctx).
+		Model(&models.HealthProfile{}).
+		Where("user_id = ?", strings.TrimSpace(userID)).
+		Update("current_weight_kg", currentWeightKg).Error
+}
+
 // CreateActivityEntry checks for an existing ActivityEntry with the same (UserID, RecordedAt),
 // returning ErrDuplicateActivityTimestamp on collision, or inserts the new ActivityEntry.
 func (repository *GormHealthProfileRepository) CreateActivityEntry(
@@ -274,6 +445,112 @@ func (repository *GormHealthProfileRepository) ListActivityEntriesByUserID(
 	}
 
 	return entries, nil
+}
+
+// UpdateActivityEntryForUser updates an ActivityEntry owned by userID, returning (nil, nil) when no matching row exists
+// and ErrDuplicateActivityTimestamp when another entry for the same user already uses the requested timestamp.
+func (repository *GormHealthProfileRepository) UpdateActivityEntryForUser(
+	ctx context.Context,
+	userID string,
+	entryID string,
+	updated *models.ActivityEntry,
+) (*models.ActivityEntry, error) {
+	if repository == nil || repository.databaseConnection == nil {
+		return nil, errors.New("database connection must not be nil")
+	}
+	if updated == nil {
+		return nil, errors.New("activity entry must not be nil")
+	}
+	if validationError := validateNonBlankRepositoryValue(userID, "user ID"); validationError != nil {
+		return nil, validationError
+	}
+	if validationError := validateNonBlankRepositoryValue(entryID, "activity entry ID"); validationError != nil {
+		return nil, validationError
+	}
+	if updated.RecordedAt.IsZero() {
+		return nil, errors.New("activity recordedAt timestamp is required")
+	}
+
+	trimmedUserID := strings.TrimSpace(userID)
+	trimmedEntryID := strings.TrimSpace(entryID)
+
+	var existingEntry models.ActivityEntry
+	lookupResult := repository.databaseConnection.WithContext(ctx).
+		Where("id = ? AND user_id = ?", trimmedEntryID, trimmedUserID).
+		First(&existingEntry)
+	if lookupResult.Error != nil {
+		if errors.Is(lookupResult.Error, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, lookupResult.Error
+	}
+	if strings.TrimSpace(existingEntry.ID) == "" {
+		return nil, nil
+	}
+
+	var duplicateTimestampCount int64
+	if countError := repository.databaseConnection.WithContext(ctx).
+		Model(&models.ActivityEntry{}).
+		Where("user_id = ? AND recorded_at = ? AND id <> ?", trimmedUserID, updated.RecordedAt.UTC(), existingEntry.ID).
+		Count(&duplicateTimestampCount).Error; countError != nil {
+		return nil, countError
+	}
+	if duplicateTimestampCount > 0 {
+		return nil, ErrDuplicateActivityTimestamp
+	}
+
+	updateResult := repository.databaseConnection.WithContext(ctx).
+		Model(&models.ActivityEntry{}).
+		Where("id = ? AND user_id = ?", existingEntry.ID, trimmedUserID).
+		Updates(map[string]any{
+			"exercise_type":    updated.ExerciseType,
+			"duration_minutes": updated.DurationMinutes,
+			"intensity":        updated.Intensity,
+			"notes":            updated.Notes,
+			"recorded_at":      updated.RecordedAt.UTC(),
+		})
+	if updateResult.Error != nil {
+		loweredError := strings.ToLower(updateResult.Error.Error())
+		if strings.Contains(loweredError, "duplicate") || strings.Contains(loweredError, "unique") {
+			return nil, ErrDuplicateActivityTimestamp
+		}
+		return nil, updateResult.Error
+	}
+	if updateResult.RowsAffected == 0 {
+		return nil, nil
+	}
+
+	existingEntry.ExerciseType = updated.ExerciseType
+	existingEntry.DurationMinutes = updated.DurationMinutes
+	existingEntry.Intensity = updated.Intensity
+	existingEntry.Notes = updated.Notes
+	existingEntry.RecordedAt = updated.RecordedAt.UTC()
+	return &existingEntry, nil
+}
+
+// DeleteActivityEntryForUser deletes an ActivityEntry owned by userID, returning false when no row matched.
+func (repository *GormHealthProfileRepository) DeleteActivityEntryForUser(
+	ctx context.Context,
+	userID string,
+	entryID string,
+) (bool, error) {
+	if repository == nil || repository.databaseConnection == nil {
+		return false, errors.New("database connection must not be nil")
+	}
+	if validationError := validateNonBlankRepositoryValue(userID, "user ID"); validationError != nil {
+		return false, validationError
+	}
+	if validationError := validateNonBlankRepositoryValue(entryID, "activity entry ID"); validationError != nil {
+		return false, validationError
+	}
+
+	deleteResult := repository.databaseConnection.WithContext(ctx).
+		Where("id = ? AND user_id = ?", strings.TrimSpace(entryID), strings.TrimSpace(userID)).
+		Delete(&models.ActivityEntry{})
+	if deleteResult.Error != nil {
+		return false, deleteResult.Error
+	}
+	return deleteResult.RowsAffected > 0, nil
 }
 
 // CreateWellnessSnapshot inserts a new historical models.WellnessSnapshot record for a user.

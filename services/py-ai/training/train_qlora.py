@@ -14,11 +14,12 @@ B in R^{d x r}, and scaling = lora_alpha / r (default 32 / 16 = 2.0).
 import argparse
 import importlib.util
 import json
-from pathlib import Path
 import platform
 import subprocess
 import sys
-from typing import Any, Dict, List, Literal, Optional, Sequence
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -37,7 +38,7 @@ class QLoRATrainingConfig(BaseModel):
     lora_r: int = Field(default=16, ge=4, le=128)
     lora_alpha: int = Field(default=32, ge=4, le=256)
     lora_dropout: float = Field(default=0.05, ge=0.0, le=0.5)
-    target_modules: List[str] = Field(
+    target_modules: list[str] = Field(
         default_factory=lambda: [
             "q_proj",
             "k_proj",
@@ -68,7 +69,7 @@ class QLoRATrainingConfig(BaseModel):
 
     @field_validator("target_modules")
     @classmethod
-    def validate_non_empty_target_modules(cls, value: List[str]) -> List[str]:
+    def validate_non_empty_target_modules(cls, value: list[str]) -> list[str]:
         """Ensure at least one transformer projection module is targeted by LoRA."""
         cleaned = [item.strip() for item in value if item and item.strip()]
         if not cleaned:
@@ -145,8 +146,8 @@ def build_peft_lora_config(config: QLoRATrainingConfig) -> Any:
 
 def build_dry_run_summary(
     config: QLoRATrainingConfig,
-    resolved_backend: Optional[ResolvedBackend] = None,
-) -> Dict[str, Any]:
+    resolved_backend: ResolvedBackend | None = None,
+) -> dict[str, Any]:
     """Produce a deterministic summary of config, LoRA math, and dataset readiness."""
     backend = resolved_backend or detect_training_backend(config.backend)
     dataset_path = Path(config.dataset_dir)
@@ -177,7 +178,7 @@ def build_dry_run_summary(
     }
 
 
-def run_mlx_lm_training(config: QLoRATrainingConfig) -> Dict[str, Any]:
+def run_mlx_lm_training(config: QLoRATrainingConfig) -> dict[str, Any]:
     """Execute LoRA fine-tuning on Apple Silicon M4 using mlx_lm.lora."""
     if not _is_module_available("mlx_lm"):
         raise RuntimeError(
@@ -222,7 +223,7 @@ def run_mlx_lm_training(config: QLoRATrainingConfig) -> Dict[str, Any]:
 def run_cuda_or_mps_training(
     config: QLoRATrainingConfig,
     backend: Literal["cuda_qlora", "mps_lora"],
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Execute HuggingFace PEFT + TRL SFTTrainer fine-tuning on CUDA (4-bit) or MPS (float16)."""
     for required_pkg in ("torch", "transformers", "peft", "trl", "datasets"):
         if not _is_module_available(required_pkg):
@@ -231,8 +232,8 @@ def run_cuda_or_mps_training(
                 "`pip install -r services/py-ai/training/requirements-train.txt`."
             )
 
-    from datasets import load_dataset  # noqa: WPS433
     import torch  # noqa: WPS433
+    from datasets import load_dataset  # noqa: WPS433
     from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: WPS433
     from trl import SFTConfig, SFTTrainer  # noqa: WPS433
 
@@ -247,7 +248,7 @@ def run_cuda_or_mps_training(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    model_kwargs: Dict[str, Any] = {"device_map": "auto"}
+    model_kwargs: dict[str, Any] = {"device_map": "auto"}
     if backend == "cuda_qlora" and config.use_4bit_quantization:
         model_kwargs["quantization_config"] = build_cuda_quantization_config(config)
     else:
@@ -293,7 +294,7 @@ def run_cuda_or_mps_training(
 def execute_training_pipeline(
     config: QLoRATrainingConfig,
     dry_run: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Validate configuration and execute either dry-run verification or hardware training."""
     resolved_backend = detect_training_backend(config.backend)
     if dry_run or resolved_backend == "cpu_dry_run":
@@ -303,7 +304,7 @@ def execute_training_pipeline(
     return run_cuda_or_mps_training(config=config, backend=resolved_backend)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for NutriSync QLoRA / LoRA fine-tuning."""
     parser = argparse.ArgumentParser(description="Fine-tune LLaMA-3.2-1B-Instruct with QLoRA/LoRA for NutriSync.")
     parser.add_argument("--base-model", default="meta-llama/Llama-3.2-1B-Instruct")

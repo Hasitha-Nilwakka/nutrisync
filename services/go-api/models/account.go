@@ -12,7 +12,7 @@ type Account struct {
 	User           User      `gorm:"foreignKey:UserID;references:ID;constraint:OnDelete:CASCADE" json:"-"`
 	Provider       string    `gorm:"column:provider;size:50;not null;uniqueIndex:idx_provider_user" json:"provider"`
 	ProviderUserID string    `gorm:"column:provider_user_id;size:255;not null;uniqueIndex:idx_provider_user" json:"providerUserId"`
-	ProviderEmail  string    `gorm:"column:provider_email;size:255;not null" json:"providerEmail"`
+	ProviderEmail  string    `gorm:"column:provider_email;type:text;not null" json:"providerEmail"`
 	CreatedAt      time.Time `gorm:"column:created_at;autoCreateTime" json:"createdAt"`
 }
 

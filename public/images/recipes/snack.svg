@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Snack">
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="#EAF6F1"/>
+  <path d="M32 24c-6-7-13-5-14 2-1 8 5 19 14 20 9-1 15-12 14-20-1-7-8-9-14-2Z" fill="#43B047"/>
+  <path d="M32 24c0-6 1-9 4-12" stroke="#1FA386" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+  <path d="M35 14c3-4 8-4 10-1-4 1-6 3-7 5Z" fill="#1FA386"/>
+  <circle cx="27" cy="34" r="2" fill="#EAF6F1"/>
+</svg>

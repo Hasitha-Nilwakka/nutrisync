@@ -48,6 +48,52 @@ function buildUpdatedCookieHeader(
     .join("; ")
 }
 
+interface ProxyRefreshResult {
+  ok: boolean
+  status: number
+  setCookieHeaders: string[]
+}
+
+const inFlightProxyRefreshes = new Map<string, Promise<ProxyRefreshResult>>()
+
+export function isPrefetchRequest(headers: Pick<Headers, "get">): boolean {
+  if (headers.get("next-router-prefetch") === "1") {
+    return true
+  }
+  const purpose = (headers.get("purpose") ?? "").toLowerCase()
+  const secPurpose = (headers.get("sec-purpose") ?? "").toLowerCase()
+  return purpose.includes("prefetch") || secPurpose.includes("prefetch")
+}
+
+function executeDeduplicatedProxyRefresh(
+  goApiBaseUrl: string,
+  refreshToken: string
+): Promise<ProxyRefreshResult> {
+  const existing = inFlightProxyRefreshes.get(refreshToken)
+  if (existing) {
+    return existing
+  }
+
+  const refreshPromise = fetch(`${goApiBaseUrl}/api/auth/refresh`, {
+    method: "POST",
+    headers: {
+      Cookie: `refresh_token=${refreshToken}`,
+    },
+    cache: "no-store",
+  })
+    .then((refreshResponse) => ({
+      ok: refreshResponse.ok,
+      status: refreshResponse.status,
+      setCookieHeaders: refreshResponse.headers.getSetCookie(),
+    }))
+    .finally(() => {
+      inFlightProxyRefreshes.delete(refreshToken)
+    })
+
+  inFlightProxyRefreshes.set(refreshToken, refreshPromise)
+  return refreshPromise
+}
+
 export async function proxy(request: NextRequest) {
   const accessToken = request.cookies.get("access_token")?.value
   const refreshToken = request.cookies.get("refresh_token")?.value
@@ -56,30 +102,27 @@ export async function proxy(request: NextRequest) {
     return NextResponse.next()
   }
 
-  if (!refreshToken) {
+  if (!refreshToken || isPrefetchRequest(request.headers)) {
     return NextResponse.next()
   }
 
   const goApiBaseUrl = process.env.GO_API_URL || DEFAULT_GO_API_BASE_URL
   try {
-    const refreshResponse = await fetch(`${goApiBaseUrl}/api/auth/refresh`, {
-      method: "POST",
-      headers: {
-        Cookie: `refresh_token=${refreshToken}`,
-      },
-      cache: "no-store",
-    })
+    const refreshResult = await executeDeduplicatedProxyRefresh(goApiBaseUrl, refreshToken)
 
-    if (!refreshResponse.ok) {
-      const loginRedirect = NextResponse.redirect(new URL("/", request.url))
-      loginRedirect.cookies.delete("access_token")
-      loginRedirect.cookies.delete("refresh_token")
-      return loginRedirect
+    if (!refreshResult.ok) {
+      // Only clear credentials on definitive auth rejection; preserve cookies on transient 429/5xx.
+      if (refreshResult.status === 401 || refreshResult.status === 403) {
+        const loginRedirect = NextResponse.redirect(new URL("/", request.url))
+        loginRedirect.cookies.delete("access_token")
+        loginRedirect.cookies.delete("refresh_token")
+        return loginRedirect
+      }
+      return NextResponse.next()
     }
 
-    const setCookieHeaders = refreshResponse.headers.getSetCookie()
     const requestHeaders = new Headers(request.headers)
-    const updatedCookieHeader = buildUpdatedCookieHeader(request, setCookieHeaders)
+    const updatedCookieHeader = buildUpdatedCookieHeader(request, refreshResult.setCookieHeaders)
     if (updatedCookieHeader) {
       requestHeaders.set("cookie", updatedCookieHeader)
     }
@@ -90,7 +133,7 @@ export async function proxy(request: NextRequest) {
       },
     })
 
-    for (const setCookieHeader of setCookieHeaders) {
+    for (const setCookieHeader of refreshResult.setCookieHeaders) {
       response.headers.append("set-cookie", setCookieHeader)
     }
 
@@ -101,5 +144,5 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/dashboard/:path*", "/profile/:path*"],
+  matcher: ["/dashboard/:path*", "/profile/:path*", "/nutrition/:path*"],
 }

@@ -1,7 +1,6 @@
-from typing import List, Optional
+
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
-
 
 # INBOUND REQUEST SCHEMAS
 
@@ -46,20 +45,33 @@ class AnonymizedActivityHistoryPoint(BaseModel):
     recorded_at: str
 
 
+class AnonymizedNutritionSummary(BaseModel):
+    average_calories: float
+    calorie_target: float
+    average_protein: float
+    protein_target: float
+    average_carbs: float
+    carbs_target: float
+    average_fats: float
+    fats_target: float
+    logged_days: int = 0
+
+
 class AnonymizedUserMetrics(BaseModel):
     current_state: AnonymizedCurrentState
     target_state: AnonymizedTargetState
-    preferences: List[str]
-    restrictions: List[str]
-    medical_conditions: Optional[str] = ""
+    preferences: list[str]
+    restrictions: list[str]
+    medical_conditions: str | None = ""
     fitness_assessment: AnonymizedFitnessAssessment
-    weight_history: List[AnonymizedWeightHistoryPoint] = Field(default_factory=list)
-    activity_history: List[AnonymizedActivityHistoryPoint] = Field(default_factory=list)
+    weight_history: list[AnonymizedWeightHistoryPoint] = Field(default_factory=list)
+    activity_history: list[AnonymizedActivityHistoryPoint] = Field(default_factory=list)
+    nutrition_summary: AnonymizedNutritionSummary | None = None
 
 
 class AnonymizedAIAnalysisPayload(BaseModel):
     subject_id: str
-    regenerate_insights: Optional[bool] = False
+    regenerate_insights: bool | None = False
     user_metrics: AnonymizedUserMetrics
 
 #OUTBOUND RESPONSE SCHEMAS
@@ -91,7 +103,8 @@ class WellnessCalculationResult(CamelCaseBaseModel):
     activity_score: float     # Automatically converts to 'activityScore'
     progress_score: float     # Automatically converts to 'progressScore'
     habits_score: float       # Automatically converts to 'habitsScore'
-    milestones: List[WellnessMilestone]
+    nutrition_score: float | None = None  # Automatically converts to 'nutritionScore'
+    milestones: list[WellnessMilestone]
 
 
 class PrioritizedAIRecommendation(CamelCaseBaseModel):
@@ -106,7 +119,7 @@ class PyAIInsightsPayload(CamelCaseBaseModel):
     prompt_strategy: str          # Automatically converts to 'promptStrategy'
     health_status_analysis: str   # Automatically converts to 'healthStatusAnalysis'
     progress_evaluation: str      # Automatically converts to 'progressEvaluation'
-    recommendations: List[PrioritizedAIRecommendation]
+    recommendations: list[PrioritizedAIRecommendation]
     weekly_summary: str           # Automatically converts to 'weeklySummary'
     monthly_summary: str          # Automatically converts to 'monthlySummary'
 

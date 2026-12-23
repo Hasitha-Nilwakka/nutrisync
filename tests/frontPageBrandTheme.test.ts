@@ -41,7 +41,7 @@ describe("Light & Dark mode CSS tokens and layout wiring", () => {
     expect(layout).toContain('attribute="class"');
   });
 
-  it("places ThemeToggle on both the landing header and dashboard header", () => {
+  it("places ThemeToggle on both the landing header and authenticated app shell header", () => {
     const landingHeader = readFileSync(
       resolve(ROOT, "feature/landing/LandingHeader.tsx"),
       "utf8"
@@ -50,7 +50,12 @@ describe("Light & Dark mode CSS tokens and layout wiring", () => {
       resolve(ROOT, "feature/dashboard/HealthDashboardClient.tsx"),
       "utf8"
     );
+    const appShell = readFileSync(
+      resolve(ROOT, "components/layout/AuthenticatedAppShell.tsx"),
+      "utf8"
+    );
     expect(landingHeader).toContain("ThemeToggle");
-    expect(dashboardClient).toContain("ThemeToggle");
+    expect(dashboardClient).toContain("AuthenticatedAppShell");
+    expect(appShell).toContain("ThemeToggle");
   });
 });

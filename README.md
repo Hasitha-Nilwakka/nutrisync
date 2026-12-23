@@ -2,7 +2,7 @@
 
 **A privacy-first AI Health & Wellness tracking and analytics platform** built on a polyglot 3-service architecture (**Next.js 16**, **Go 1.26**, and **Python FastAPI**).
 
-NutriSync tracks weight, BMI, physical activity, and daily habits, computes deterministic wellness scores and milestones, and generates personalized, clinically guardrailed AI insights—without ever exposing user PII to the AI layer.
+NutriSync tracks weight, BMI, physical activity, daily habits, and full-cycle nutrition (meal planning, recipe generation, calorie/macro/micronutrient tracking, and shopping lists), computes deterministic wellness scores and milestones, and generates personalized, clinically guardrailed AI insights—without ever exposing user PII to the AI layer.
 
 ---
 
@@ -24,9 +24,9 @@ NutriSync tracks weight, BMI, physical activity, and daily habits, computes dete
 ```mermaid
 flowchart LR
     Client["Browser / Client"] --> Next["Next.js 16 (:3000)\nReact 19 · Tailwind v4 · Shadcn/ui"]
-    Next -->|"/api/auth/* · /api/go/* · /api/health/*"| Go["Go Core & Auth API (:8080)\nGo 1.26 · GORM · JWT · OAuth2 · 2FA"]
-    Go -->|"Exclusive DB Owner"| DB[("PostgreSQL 17 (:5432)")]
-    Go -->|"Anonymized Metrics (No PII)"| Py["Python AI & Analytics (:8000)\nFastAPI · Pandas · NumPy · SciSpacy"]
+    Next -->|"/api/auth/* · /api/go/* · /api/health/* · /api/nutrition/*"| Go["Go Core & Auth API (:8080)\nGo 1.26 · GORM · JWT · OAuth2 · 2FA"]
+    Go -->|"Exclusive DB Owner"| DB[("PostgreSQL 17 + pgvector (:5432)")]
+    Go -->|"Anonymized Metrics (No PII)"| Py["Python AI & Analytics (:8000)\nFastAPI · Pandas · NumPy · SciSpacy · FastEmbed"]
     Py -->|"Layer 3 Guardrailed Inference"| LLM["LLM Endpoint\nOllama / MLX / OpenAI-Compatible"]
 ```
 
@@ -35,9 +35,10 @@ flowchart LR
 ## Key Features
 
 - **Health Profile & Habit Tracking:** Track weight history, height, target goals, activity logs, and daily wellness habits.
-- **Deterministic Wellness Score Engine:** Transparent weighted scoring (`0.3 × BMI + 0.3 × Activity + 0.2 × Progress + 0.2 × Habits`) with historical trend compaction and milestone projections.
+- **Nutrition & Counting Calories Suite:** Manage dietary preferences & allergies, search and AI-generate allergen-guarded recipes backed by `pgvector` RAG (`BAAI/bge-small-en-v1.5`), build versioned meal plans & auto-aggregated shopping lists, log meals, and analyze daily/range calorie deficits, macros, and micronutrients.
+- **Deterministic Wellness Score Engine:** Transparent weighted scoring (`0.3 × BMI + 0.3 × Activity + 0.2 × Progress + 0.2 × Habits`, extending to `0.25 BMI + 0.25 Activity + 0.15 Progress + 0.15 Habits + 0.20 Nutrition` once nutrition logs exist) with historical trend compaction and milestone projections.
 - **AI-Powered Insights with Clinical Guardrails:** Actionable nutrition and fitness recommendations constrained by user-declared health conditions, validated against strict schemas and safety filters.
-- **Full Authentication Suite:** Email/password registration with verification, Google & GitHub OAuth2, TOTP 2FA setup/verification, and secure password reset flows.
+- **Production-Grade Auth, Encryption & GDPR Controls:** Email/password registration with verification (`SKIP_EMAIL_VERIFICATION` supported for SMTP-restricted hosts), Google & GitHub OAuth2, TOTP 2FA, AES-256-GCM at-rest encryption for sensitive health fields (`DATA_ENCRYPTION_KEY`), sliding-window rate limiting, and GDPR consent/export/deletion flows.
 
 ---
 
@@ -45,9 +46,9 @@ flowchart LR
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Frontend** | Next.js 16.4 (App Router, Turbopack), React 19.3, TypeScript 5, Tailwind CSS v4, Shadcn/ui, React Hook Form, Zod v4 |
-| **Core Backend & Auth** | Go 1.26 (`net/http`), GORM, PostgreSQL 17, JWT + Refresh Token Rotation, Google/GitHub OAuth2, TOTP 2FA, SMTP |
-| **Analytics & AI** | Python 3.12, FastAPI, Uvicorn, Pydantic v2, Pandas, NumPy, SciSpacy, QLoRA/LoRA (`mlx_lm` / Ollama / OpenAI-compatible) |
+| **Frontend** | Next.js 16.5 (App Router, Turbopack), React 19.3, TypeScript 5, Tailwind CSS v4, Shadcn/ui, Recharts 3, React Hook Form, Zod v4 |
+| **Core Backend & Auth** | Go 1.26 (`net/http`), GORM, PostgreSQL 17 + `pgvector`, AES-256-GCM Encryption, JWT + Refresh Token Rotation, Google/GitHub OAuth2, TOTP 2FA, SMTP |
+| **Analytics & AI** | Python 3.12, FastAPI, Uvicorn, Pydantic v2, Pandas, NumPy, SciSpacy, FastEmbed (`bge-small-en-v1.5`), DeepSeek / Ollama / MLX / OpenAI-compatible |
 | **Testing & Tooling** | Vitest, Playwright (E2E), `go test` / `go vet`, `pytest`, Docker Compose, `pnpm` |
 
 ---
@@ -78,7 +79,7 @@ flowchart LR
 ```bash
 cp .env.example .env
 ```
-Update `JWT_SECRET` (and optionally OAuth/SMTP/LLM variables) in `.env`.
+Update `JWT_SECRET` and `DATA_ENCRYPTION_KEY` (required when `NODE_ENV=production` or `APP_ENV=production`, generated with `openssl rand -base64 32`), plus optional `DEEPSEEK_API_KEY`, `SKIP_EMAIL_VERIFICATION`, OAuth, and SMTP variables in `.env`.
 
 ### 2. Run with Docker Compose (Recommended)
 Starts **PostgreSQL (`:5432`)**, **Go API (`:8080`)**, **Python AI (`:8000`)**, and **Next.js (`:3000`)**:

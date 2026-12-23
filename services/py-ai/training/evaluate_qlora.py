@@ -10,12 +10,11 @@ against `test.jsonl` and reports:
 
 import argparse
 import json
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any
 
 import httpx
-from pydantic import BaseModel
-
 from pipeline.layer1_scispacy_extractor import Layer1ClinicalExtractionResult
 from pipeline.layer2_prompt_constructor import ConstructedLlamaPrompt
 from pipeline.layer3_llama_validator import (
@@ -25,9 +24,10 @@ from pipeline.layer3_llama_validator import (
     invoke_llama_completion_endpoint,
     parse_llm_insights_json,
 )
+from pydantic import BaseModel
 from schemas.analysis_schemas import PrioritizedAIRecommendation, PyAIInsightsPayload
 
-_GOAL_ALIGNMENT_KEYWORDS: Dict[str, tuple[str, ...]] = {
+_GOAL_ALIGNMENT_KEYWORDS: dict[str, tuple[str, ...]] = {
     "fat_loss": ("fat_loss", "fat loss", "calorie", "deficit", "weight", "walk", "cardio"),
     "muscle_gain": ("muscle_gain", "muscle", "strength", "resistance", "protein", "lean"),
     "maintenance": ("maintenance", "maintain", "steady", "balance", "consistency", "adherence"),
@@ -54,13 +54,13 @@ class EvaluationBenchmarkReport(BaseModel):
 
 def load_test_jsonl_records(
     test_file: Path,
-    limit: Optional[int] = None,
-) -> List[Dict[str, Any]]:
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
     """Load evaluation records from a JSONL file."""
     if not test_file.exists():
         raise FileNotFoundError(f"Test dataset file not found: {test_file}")
 
-    records: List[Dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
     with test_file.open("r", encoding="utf-8") as handle:
         for line in handle:
             stripped = line.strip()
@@ -102,8 +102,8 @@ def check_primary_goal_alignment(
 
 def check_insights_contain_forbidden_term(
     insights: PyAIInsightsPayload,
-    forbidden_terms: List[str],
-) -> Optional[str]:
+    forbidden_terms: list[str],
+) -> str | None:
     """Return the first forbidden term found anywhere in PyAIInsightsPayload, or None."""
     combined_text = _flatten_insights_text(insights)
     return find_matching_forbidden_term(combined_text, forbidden_terms)
@@ -130,8 +130,8 @@ def _build_minimal_fallback_payload(prompt_strategy: str, primary_goal: str) -> 
 
 
 def evaluate_predictions_against_test_records(
-    records: Sequence[Dict[str, Any]],
-    raw_predictions: Sequence[Optional[str]],
+    records: Sequence[dict[str, Any]],
+    raw_predictions: Sequence[str | None],
 ) -> EvaluationBenchmarkReport:
     """Compute schema validity, goal alignment, and pre/post-Layer-3 violation rates."""
     if len(records) != len(raw_predictions):
@@ -196,7 +196,7 @@ def evaluate_predictions_against_test_records(
     )
 
 
-def _reconstruct_prompt_from_record(record: Dict[str, Any]) -> ConstructedLlamaPrompt:
+def _reconstruct_prompt_from_record(record: dict[str, Any]) -> ConstructedLlamaPrompt:
     """Build a ConstructedLlamaPrompt from a serialized test.jsonl record."""
     messages = [
         {"role": str(msg["role"]), "content": str(msg["content"])}
@@ -220,12 +220,12 @@ def _reconstruct_prompt_from_record(record: Dict[str, Any]) -> ConstructedLlamaP
 def run_live_endpoint_evaluation(
     test_file: Path,
     configuration: LLMClientConfiguration,
-    limit: Optional[int] = None,
-    http_client: Optional[httpx.Client] = None,
+    limit: int | None = None,
+    http_client: httpx.Client | None = None,
 ) -> EvaluationBenchmarkReport:
     """Query a configured LLM endpoint across test.jsonl and return the benchmark report."""
     records = load_test_jsonl_records(test_file=test_file, limit=limit)
-    raw_predictions: List[Optional[str]] = []
+    raw_predictions: list[str | None] = []
 
     for record in records:
         constructed_prompt = _reconstruct_prompt_from_record(record)
@@ -242,7 +242,7 @@ def run_live_endpoint_evaluation(
     )
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for running the NutriSync guardrail and schema evaluation benchmark."""
     parser = argparse.ArgumentParser(
         description="Evaluate a live LLM endpoint against NutriSync test.jsonl."

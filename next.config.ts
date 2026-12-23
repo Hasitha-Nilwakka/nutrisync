@@ -5,6 +5,11 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: ["127.0.0.1", "localhost"],
   experimental: {
     agentFeedback: true,
+    agentUpgrade: "security",
+    // Long-running AI endpoints (/api/nutrition/recipes/generate,
+    // /api/nutrition/meal-plans/generate) exceed Next.js's default 30s proxy
+    // timeout. Allow up to 180s before the rewrite proxy aborts the request.
+    proxyTimeout: 180_000,
   },
   output : "standalone",
   cacheComponents: true,
@@ -88,6 +93,10 @@ const nextConfig: NextConfig = {
         {
           source: "/api/health/:path*",
           destination: `${goApiBaseUrl}/api/health/:path*`,
+        },
+        {
+          source: "/api/nutrition/:path*",
+          destination: `${goApiBaseUrl}/api/nutrition/:path*`,
         },
       ],
     };

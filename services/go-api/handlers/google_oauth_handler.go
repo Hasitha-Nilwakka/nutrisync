@@ -290,19 +290,21 @@ func (handler *GoogleOAuthHandler) HandleGoogleOAuthCallback(
 		return
 	}
 
-	expirationTimeUTC := time.Now().UTC().Add(refreshTokenLifetimeDuration)
+	currentTimeUTC := time.Now().UTC()
+	expirationTimeUTC := currentTimeUTC.Add(refreshTokenLifetimeDuration)
 	var userAgentPointer *string
 	if userAgentHeader := strings.TrimSpace(request.UserAgent()); userAgentHeader != "" {
 		userAgentPointer = &userAgentHeader
 	}
 
 	sessionRecord := &models.Session{
-		ID:        sessionID,
-		UserID:    userRecord.ID,
-		UserAgent: userAgentPointer,
-		IPAddress: extractClientIPAddress(request),
-		Revoked:   false,
-		ExpiresAt: expirationTimeUTC,
+		ID:             sessionID,
+		UserID:         userRecord.ID,
+		UserAgent:      userAgentPointer,
+		IPAddress:      extractClientIPAddress(request),
+		Revoked:        false,
+		LastActivityAt: currentTimeUTC,
+		ExpiresAt:      expirationTimeUTC,
 	}
 
 	initialRefreshToken := &models.RefreshToken{

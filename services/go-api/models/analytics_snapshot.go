@@ -17,6 +17,7 @@ type WellnessSnapshot struct {
 	ActivityScore     float64   `gorm:"column:activity_score;not null" json:"activityScore"`
 	ProgressScore     float64   `gorm:"column:progress_score;not null" json:"progressScore"`
 	HabitsScore       float64   `gorm:"column:habits_score;not null" json:"habitsScore"`
+	NutritionScore    *float64  `gorm:"column:nutrition_score" json:"nutritionScore,omitempty"`
 	MilestonesJSON    string    `gorm:"column:milestones_json;type:text;not null" json:"milestonesJson"`
 	RecordedAt        time.Time `gorm:"column:recorded_at;not null;index" json:"recordedAt"`
 	CreatedAt         time.Time `gorm:"column:created_at;autoCreateTime" json:"createdAt"`

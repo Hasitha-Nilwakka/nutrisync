@@ -52,11 +52,13 @@ export function GdprExportButton() {
       type="button"
       variant="outline"
       size="sm"
+      aria-label="Export health data as JSON"
+      title="Export health data as JSON"
       disabled={isExporting}
       onClick={handleExport}
     >
       {isExporting ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
-      <span>Export JSON</span>
+      <span className="hidden lg:inline">Export JSON</span>
     </Button>
   )
 }

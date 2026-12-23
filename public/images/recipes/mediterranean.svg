@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Mediterranean cuisine">
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="#EAF6F1"/>
+  <path d="M20 16c8 2 16 2 24-2" stroke="#1FA386" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+  <path d="M24 16c2-4 6-5 9-4-2 4-5 5-9 4Z" fill="#43B047"/>
+  <path d="M34 15c2-4 6-5 9-4-2 4-5 5-9 4Z" fill="#43B047"/>
+  <ellipse cx="27" cy="21" rx="3" ry="4.5" fill="#5E7A3A"/>
+  <ellipse cx="37" cy="20" rx="3" ry="4.5" fill="#5E7A3A"/>
+  <path d="M14 44a18 18 0 0 0 36 0Z" fill="#18A999"/>
+  <path d="M20 44a12 12 0 0 0 24 0" fill="#DFF5EC"/>
+</svg>

@@ -110,8 +110,13 @@ describe("Profile GDPR consent gate, brand header, and account deletion", () => 
       path.join(repoRoot, "feature/profile/ProfilePageClient.tsx"),
       "utf8"
     )
-    expect(profileClientSource).toContain("<NutriSyncBrand")
-    expect(profileClientSource).toContain("<ThemeToggle")
+    const appShellSource = fs.readFileSync(
+      path.join(repoRoot, "components/layout/AuthenticatedAppShell.tsx"),
+      "utf8"
+    )
+    expect(profileClientSource).toContain("<AuthenticatedAppShell")
+    expect(appShellSource).toContain("<NutriSyncBrand")
+    expect(appShellSource).toContain("<ThemeToggle")
     expect(profileClientSource).toContain("<PrivacyAndAccountDeletionCard")
 
     const deletionCardSource = fs.readFileSync(

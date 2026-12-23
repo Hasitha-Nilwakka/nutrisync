@@ -33,6 +33,8 @@ services:
       APP_URL: ${APP_URL:-http://localhost:3000}
       PY_AI_URL: ${DOCKER_PY_AI_URL:-http://py-ai:8000}
       JWT_SECRET: ${JWT_SECRET:-}
+      DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:-}
+      SKIP_EMAIL_VERIFICATION: ${SKIP_EMAIL_VERIFICATION:-false}
       EMAIL_USER: ${EMAIL_USER:-}
       EMAIL_APP_PASSWORD: ${EMAIL_APP_PASSWORD:-}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
@@ -56,6 +58,19 @@ services:
       LLM_MODEL: ${LLM_MODEL:-nutrisync-llama}
       LLM_API_FORMAT: ${LLM_API_FORMAT:-ollama_chat}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-15.0}
+      LLM_NUTRITION_API_URL: ${LLM_NUTRITION_API_URL:-https://api.deepseek.com/chat/completions}
+      LLM_NUTRITION_API_KEY: ${LLM_NUTRITION_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      LLM_RECIPE_MODEL: ${LLM_RECIPE_MODEL:-deepseek-v4-pro}
+      LLM_RECIPE_TEMPERATURE: ${LLM_RECIPE_TEMPERATURE:-1.0}
+      LLM_RECIPE_TOP_P: ${LLM_RECIPE_TOP_P:-0.95}
+      LLM_RECIPE_MAX_TOKENS: ${LLM_RECIPE_MAX_TOKENS:-4096}
+      LLM_ANALYSIS_MODEL: ${LLM_ANALYSIS_MODEL:-deepseek-flash}
+      LLM_ANALYSIS_TEMPERATURE: ${LLM_ANALYSIS_TEMPERATURE:-0.0}
+      LLM_ANALYSIS_TOP_P: ${LLM_ANALYSIS_TOP_P:-1.0}
+      LLM_ANALYSIS_MAX_TOKENS: ${LLM_ANALYSIS_MAX_TOKENS:-4096}
+      LLM_NUTRITION_TIMEOUT_SECONDS: ${LLM_NUTRITION_TIMEOUT_SECONDS:-90.0}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -64,7 +79,7 @@ services:
     restart: unless-stopped
 
   db:
-    image: postgres:17-alpine
+    image: pgvector/pgvector:pg17
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     environment:

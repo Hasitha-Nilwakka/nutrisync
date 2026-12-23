@@ -88,11 +88,12 @@ func (handler *TwoFactorHandler) authenticateUserViaAccessTokenCookie(request *h
 		return nil, sessionLookupError
 	}
 
-	if sessionRecord != nil {
-		currentTimeUTC := time.Now().UTC()
-		if sessionRecord.UserID != claims.Subject || sessionRecord.Revoked || !currentTimeUTC.Before(sessionRecord.ExpiresAt) {
-			return nil, errors.New("session is expired or revoked")
-		}
+	currentTimeUTC := time.Now().UTC()
+	if sessionRecord == nil || sessionRecord.UserID != claims.Subject || !isSessionActiveAt(sessionRecord, currentTimeUTC) {
+		return nil, errors.New("session is expired or revoked")
+	}
+	if touchError := handler.sessionRepository.TouchSessionActivity(request.Context(), sessionRecord.ID, currentTimeUTC); touchError != nil {
+		return nil, errors.New("failed to update session activity")
 	}
 
 	userRecord, userLookupError := handler.twoFactorRepository.FindUserByID(request.Context(), claims.Subject)
@@ -320,12 +321,13 @@ func (handler *TwoFactorHandler) HandleTwoFactorLoginVerifyRequest(responseWrite
 	}
 
 	sessionRecord := &models.Session{
-		ID:        sessionID,
-		UserID:    userRecord.ID,
-		UserAgent: userAgentPointer,
-		IPAddress: extractClientIPAddress(request),
-		Revoked:   false,
-		ExpiresAt: expirationTimeUTC,
+		ID:             sessionID,
+		UserID:         userRecord.ID,
+		UserAgent:      userAgentPointer,
+		IPAddress:      extractClientIPAddress(request),
+		Revoked:        false,
+		LastActivityAt: currentTimeUTC,
+		ExpiresAt:      expirationTimeUTC,
 	}
 
 	initialRefreshToken := &models.RefreshToken{

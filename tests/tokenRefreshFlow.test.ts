@@ -2,7 +2,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { describe, expect, it } from "vitest"
 import { shouldAttemptTokenRefresh } from "../lib/api/setupAxiosRefreshInterceptor"
-import { isJwtExpired } from "../proxy"
+import { isJwtExpired, isPrefetchRequest } from "../proxy"
 
 const repoRoot = path.resolve(__dirname, "..")
 
@@ -21,6 +21,13 @@ describe("Access & refresh token silent refresh flow", () => {
     expect(isJwtExpired("malformed.jwt", now)).toBe(true)
   })
 
+  it("identifies Next.js router and browser prefetch headers so prefetches never race refresh", () => {
+    expect(isPrefetchRequest(new Headers({ "next-router-prefetch": "1" }))).toBe(true)
+    expect(isPrefetchRequest(new Headers({ purpose: "prefetch" }))).toBe(true)
+    expect(isPrefetchRequest(new Headers({ "sec-purpose": "prefetch;prerender" }))).toBe(true)
+    expect(isPrefetchRequest(new Headers())).toBe(false)
+  })
+
   it("attempts refresh only on non-auth 401s that have not already retried", () => {
     expect(shouldAttemptTokenRefresh("/api/health/dashboard", 401, false)).toBe(true)
     expect(shouldAttemptTokenRefresh("/api/health/dashboard", 401, true)).toBe(false)
@@ -29,11 +36,20 @@ describe("Access & refresh token silent refresh flow", () => {
     expect(shouldAttemptTokenRefresh("/api/auth/refresh", 401, false)).toBe(false)
   })
 
-  it("configures proxy.ts for /dashboard and /profile and mounts AuthRefreshProvider in layout.tsx", () => {
+  it("configures proxy.ts for /dashboard, /profile, and /nutrition with 401/403-only logout and mounts AuthRefreshProvider", () => {
     const proxySource = fs.readFileSync(path.join(repoRoot, "proxy.ts"), "utf8")
     expect(proxySource).toContain("/api/auth/refresh")
     expect(proxySource).toContain("/dashboard/:path*")
     expect(proxySource).toContain("/profile/:path*")
+    expect(proxySource).toContain("/nutrition/:path*")
+    expect(proxySource).toContain("refreshResult.status === 401 || refreshResult.status === 403")
+    expect(proxySource).toContain("executeDeduplicatedProxyRefresh")
+
+    const interceptorSource = fs.readFileSync(
+      path.join(repoRoot, "lib/api/setupAxiosRefreshInterceptor.ts"),
+      "utf8"
+    )
+    expect(interceptorSource).toContain("navigator.locks")
 
     const layoutSource = fs.readFileSync(path.join(repoRoot, "app/layout.tsx"), "utf8")
     expect(layoutSource).toContain("<AuthRefreshProvider")

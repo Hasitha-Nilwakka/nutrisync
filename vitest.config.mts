@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 export default defineConfig({
   resolve: {
     alias: {
-      "server-only": resolve(__dirname, "tests/mocks/empty.ts"),
+      "server-only": resolve(import.meta.dirname, "tests/mocks/empty.ts"),
     },
   },
 

@@ -2,13 +2,20 @@
 // Allows editing biometric metrics, fitness goals, dietary preferences/restrictions, and privacy toggles.
 "use client"
 
-import { useEffect, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useState,
+  type MouseEvent,
+  type Ref,
+} from "react"
 import Link from "next/link"
 import axios from "axios"
 import { useRouter } from "next/navigation"
-import { useForm, useWatch, type SubmitHandler } from "react-hook-form"
+import { useForm, useWatch } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
-import { Activity, AlertCircle, Loader2, Save } from "lucide-react"
+import { Activity, AlertCircle, Info, Loader2, Save } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -49,9 +56,43 @@ import {
   type HealthProfileFormData,
 } from "@/lib/schemas/healthProfileSchema"
 
+export interface HealthProfileSettingsFormHandle {
+  submit: () => Promise<boolean>
+}
+
 interface HealthProfileSettingsFormProps {
   consented: boolean
   hasHealthProfile: boolean
+  onDirtyStateChange?: (isDirty: boolean) => void
+  onGuardedLinkClick?: (
+    event: MouseEvent<HTMLAnchorElement>,
+    destinationHref: string
+  ) => void
+  ref?: Ref<HealthProfileSettingsFormHandle>
+}
+
+// Display labels aligned with /nutrition/preferences while keeping the underlying
+// Part 1 Zod enum values unchanged for backend/schema compatibility.
+const DIETARY_PREFERENCE_DISPLAY_LABELS: Partial<
+  Record<(typeof DIETARY_PREFERENCE_OPTIONS)[number], string>
+> = {
+  balanced: "Omnivore (Balanced)",
+}
+
+const DIETARY_RESTRICTION_DISPLAY_LABELS: Record<
+  (typeof DIETARY_RESTRICTION_OPTIONS)[number],
+  string
+> = {
+  gluten_free: "Wheat / Gluten (Gluten-Free)",
+  dairy_free: "Milk / Dairy (Dairy-Free)",
+  nut_allergy: "Tree Nuts",
+  shellfish_allergy: "Shellfish",
+  soy_free: "Soy",
+  egg_free: "Eggs",
+  halal: "Halal",
+  kosher: "Kosher",
+  low_sodium: "Low Sodium",
+  low_sugar: "Low Sugar",
 }
 
 function formatOptionLabel(value: string): string {
@@ -64,6 +105,9 @@ function formatOptionLabel(value: string): string {
 export function HealthProfileSettingsForm({
   consented,
   hasHealthProfile,
+  onDirtyStateChange,
+  onGuardedLinkClick,
+  ref,
 }: HealthProfileSettingsFormProps) {
   const router = useRouter()
   const [isLoading, setIsLoading] = useState(consented && hasHealthProfile)
@@ -165,37 +209,60 @@ export function HealthProfileSettingsForm({
     setValue(fieldName, nextValues, { shouldDirty: true, shouldValidate: true })
   }
 
-  const onSubmit: SubmitHandler<HealthProfileFormData> = async (data) => {
-    try {
-      const response = await axios.put<HealthProfileResponse>(
-        "/api/health/profile",
-        data,
-        { withCredentials: true }
-      )
-      reset(mapHealthProfileResponseToFormData(response.data))
-      showAPIResponseToast({
-        type: "success",
-        title: "Health Profile Updated",
-        message: "Your metrics, goals, and privacy preferences have been saved.",
-      })
-      router.refresh()
-    } catch (error) {
-      if (axios.isAxiosError(error) && error.response?.status === 401) {
-        router.replace("/")
+  const onSubmit = useCallback(
+    async (data: HealthProfileFormData): Promise<boolean> => {
+      try {
+        const response = await axios.put<HealthProfileResponse>(
+          "/api/health/profile",
+          data,
+          { withCredentials: true }
+        )
+        reset(mapHealthProfileResponseToFormData(response.data))
+        showAPIResponseToast({
+          type: "success",
+          title: "Health Profile Updated",
+          message: "Your metrics, goals, and privacy preferences have been saved.",
+        })
         router.refresh()
-        return
+        return true
+      } catch (error) {
+        if (axios.isAxiosError(error) && error.response?.status === 401) {
+          router.replace("/")
+          router.refresh()
+          return false
+        }
+        const message =
+          axios.isAxiosError(error) && typeof error.response?.data?.error === "string"
+            ? error.response.data.error
+            : "Unable to save your health profile changes."
+        showAPIResponseToast({
+          type: "error",
+          title: "Update Failed",
+          message,
+        })
+        return false
       }
-      const message =
-        axios.isAxiosError(error) && typeof error.response?.data?.error === "string"
-          ? error.response.data.error
-          : "Unable to save your health profile changes."
-      showAPIResponseToast({
-        type: "error",
-        title: "Update Failed",
-        message,
-      })
-    }
-  }
+    },
+    [reset, router]
+  )
+
+  useEffect(() => {
+    onDirtyStateChange?.(isDirty)
+  }, [isDirty, onDirtyStateChange])
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      submit: async () => {
+        let didSaveSucceed = false
+        await handleSubmit(async (data) => {
+          didSaveSucceed = await onSubmit(data)
+        })()
+        return didSaveSucceed
+      },
+    }),
+    [handleSubmit, onSubmit]
+  )
 
   if (profileMissing) {
     return (
@@ -617,6 +684,25 @@ export function HealthProfileSettingsForm({
         {/* Nutrition & Habits */}
         <FieldSet>
           <FieldLegend>Nutrition, Habits & Medical Notes</FieldLegend>
+          <div
+            role="note"
+            className="flex items-start gap-2.5 rounded-lg border border-primary/25 bg-primary/5 px-3.5 py-3 text-sm"
+          >
+            <Info className="mt-0.5 size-4 shrink-0 text-primary" />
+            <p className="leading-relaxed text-foreground/90">
+              Synced with your{" "}
+              <Link
+                href="/nutrition/preferences"
+                onClick={(event) =>
+                  onGuardedLinkClick?.(event, "/nutrition/preferences")
+                }
+                className="font-medium text-primary underline underline-offset-4 hover:text-primary/80"
+              >
+                Nutrition Preferences
+              </Link>{" "}
+              — manage custom allergies, cuisines, daily calorie/macro targets, and meal times in Nutrition Preferences.
+            </p>
+          </div>
           <div className="space-y-4">
             <div className="space-y-2">
               <FieldLabel>Dietary Preferences</FieldLabel>
@@ -636,7 +722,10 @@ export function HealthProfileSettingsForm({
                         )
                       }
                     />
-                    <span>{formatOptionLabel(pref)}</span>
+                    <span>
+                      {DIETARY_PREFERENCE_DISPLAY_LABELS[pref] ??
+                        formatOptionLabel(pref)}
+                    </span>
                   </label>
                 ))}
               </div>
@@ -660,7 +749,7 @@ export function HealthProfileSettingsForm({
                         )
                       }
                     />
-                    <span>{formatOptionLabel(restriction)}</span>
+                    <span>{DIETARY_RESTRICTION_DISPLAY_LABELS[restriction]}</span>
                   </label>
                 ))}
               </div>

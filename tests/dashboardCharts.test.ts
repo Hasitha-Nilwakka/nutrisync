@@ -85,14 +85,14 @@ describe("Dashboard charts and user health infographic", () => {
     expect(computeWeightGoalProgress(80, 82, 70)).toBe(0)
   })
 
-  it("wires Section 04 Health Infographic at the bottom of HealthDashboardClient", () => {
+  it("wires the Health Infographic tab panel in HealthDashboardClient", () => {
     const dashboardSource = fs.readFileSync(
       path.join(repoRoot, "feature/dashboard/HealthDashboardClient.tsx"),
       "utf8"
     )
-    expect(dashboardSource).toContain('href="#infographic"')
     expect(dashboardSource).toContain('id="infographic"')
-    expect(dashboardSource).toContain("04 · Health Infographic")
+    expect(dashboardSource).toContain('aria-labelledby="dashboard-tab-infographic"')
+    expect(dashboardSource).toContain("Health Infographic")
     expect(dashboardSource).toContain("<UserHealthInfographicSection")
   })
 })

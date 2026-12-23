@@ -52,11 +52,11 @@ func createDryRunGormDatabaseConnection(testingInstance *testing.T) *gorm.DB {
 // satisfies the UserRegistrationRepository interface contract.
 func TestNewGormUserRegistrationRepositoryImplementsInterface(testingInstance *testing.T) {
 	dryRunDatabase := createDryRunGormDatabaseConnection(testingInstance)
-	var repositoryInterface UserRegistrationRepository = NewGormUserRegistrationRepository(dryRunDatabase)
-
-	if repositoryInterface == nil {
+	repository := NewGormUserRegistrationRepository(dryRunDatabase)
+	if repository == nil {
 		testingInstance.Fatal("expected non-nil UserRegistrationRepository instance")
 	}
+	var _ UserRegistrationRepository = repository
 }
 
 // TestFindUserByEmailAddressValidationAndQueryGeneration verifies input validation and SQL generation

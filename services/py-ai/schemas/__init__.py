@@ -14,16 +14,16 @@ from .analysis_schemas import (
 )
 
 __all__ = [
-    "AnonymizedCurrentState",
-    "AnonymizedTargetState",
-    "AnonymizedFitnessAssessment",
-    "AnonymizedWeightHistoryPoint",
-    "AnonymizedActivityHistoryPoint",
-    "AnonymizedUserMetrics",
     "AnonymizedAIAnalysisPayload",
-    "WellnessMilestone",
-    "WellnessCalculationResult",
+    "AnonymizedActivityHistoryPoint",
+    "AnonymizedCurrentState",
+    "AnonymizedFitnessAssessment",
+    "AnonymizedTargetState",
+    "AnonymizedUserMetrics",
+    "AnonymizedWeightHistoryPoint",
     "PrioritizedAIRecommendation",
-    "PyAIInsightsPayload",
     "PyAIAnalysisResponse",
+    "PyAIInsightsPayload",
+    "WellnessCalculationResult",
+    "WellnessMilestone",
 ]

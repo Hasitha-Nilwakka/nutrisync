@@ -56,10 +56,10 @@ func TestNewGormUserSessionRepositoryValidatesDatabaseConnection(testingInstance
 		testingInstance.Fatalf("expected NewGormUserSessionRepository to succeed, got: %v", initError)
 	}
 
-	var repositoryInterface UserSessionRepository = repository
-	if repositoryInterface == nil {
+	if repository == nil {
 		testingInstance.Fatal("expected non-nil UserSessionRepository")
 	}
+	var _ UserSessionRepository = repository
 }
 
 // TestGormUserSessionRepositoryMethodsValidationAndDryRunExecution verifies FindUserByEmailForLogin,

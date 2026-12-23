@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/github"
@@ -35,6 +36,9 @@ func (stubMainSessionRepository) RevokeSessionAndAllRefreshTokens(ctx context.Co
 }
 func (stubMainSessionRepository) FindSessionByID(ctx context.Context, sessionID string) (*models.Session, error) {
 	return nil, nil
+}
+func (stubMainSessionRepository) TouchSessionActivity(ctx context.Context, sessionID string, activeAt time.Time) error {
+	return nil
 }
 func (stubMainSessionRepository) AcceptUserGDPRConsent(ctx context.Context, userID string) error {
 	return nil

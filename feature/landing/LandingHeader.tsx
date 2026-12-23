@@ -41,6 +41,7 @@ export function LandingHeader() {
           <Button
             variant="ghost"
             size="sm"
+            nativeButton={false}
             render={<a href="#auth-panel" />}
             className="hidden sm:inline-flex"
           >

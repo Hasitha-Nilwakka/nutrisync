@@ -71,6 +71,20 @@ type AnonymizedActivityHistoryPoint struct {
 	RecordedAt      time.Time `json:"recorded_at"`
 }
 
+// AnonymizedNutritionSummary represents PII-free rolling nutrition intake averages and targets
+// sent to py-ai for ADR-0006 nutrition component scoring (snake_case matching analysis_schemas.py).
+type AnonymizedNutritionSummary struct {
+	AverageCalories float64 `json:"average_calories"`
+	CalorieTarget   float64 `json:"calorie_target"`
+	AverageProtein  float64 `json:"average_protein"`
+	ProteinTarget   float64 `json:"protein_target"`
+	AverageCarbs    float64 `json:"average_carbs"`
+	CarbsTarget     float64 `json:"carbs_target"`
+	AverageFats     float64 `json:"average_fats"`
+	FatsTarget      float64 `json:"fats_target"`
+	LoggedDays      int     `json:"logged_days"`
+}
+
 // AnonymizedUserMetrics represents the structured health metrics sent to py-ai.
 type AnonymizedUserMetrics struct {
 	CurrentState      AnonymizedCurrentState           `json:"current_state"`
@@ -81,6 +95,7 @@ type AnonymizedUserMetrics struct {
 	FitnessAssessment AnonymizedFitnessAssessment      `json:"fitness_assessment"`
 	WeightHistory     []AnonymizedWeightHistoryPoint   `json:"weight_history"`
 	ActivityHistory   []AnonymizedActivityHistoryPoint `json:"activity_history"`
+	NutritionSummary  *AnonymizedNutritionSummary      `json:"nutrition_summary,omitempty"`
 }
 
 // AnonymizedAIAnalysisPayload is the PII-free request payload sent from go-api to py-ai (POST /api/v1/analyze).
@@ -110,6 +125,7 @@ type WellnessCalculationResult struct {
 	ActivityScore     float64             `json:"activityScore"`
 	ProgressScore     float64             `json:"progressScore"`
 	HabitsScore       float64             `json:"habitsScore"`
+	NutritionScore    *float64            `json:"nutritionScore,omitempty"`
 	Milestones        []WellnessMilestone `json:"milestones"`
 }
 
@@ -192,9 +208,15 @@ func BuildAnonymizedAIAnalysisPayload(
 	weights []models.WeightEntry,
 	activities []models.ActivityEntry,
 	regenerateInsights bool,
+	optionalNutritionSummary ...*AnonymizedNutritionSummary,
 ) (*AnonymizedAIAnalysisPayload, error) {
 	if profile == nil || strings.TrimSpace(profile.UserID) == "" {
 		return nil, errors.New("health profile with non-empty user ID is required")
+	}
+
+	var resolvedNutritionSummary *AnonymizedNutritionSummary
+	if len(optionalNutritionSummary) > 0 {
+		resolvedNutritionSummary = optionalNutritionSummary[0]
 	}
 
 	subjectHash := sha256.Sum256([]byte(anonymizedSubjectIDSaltPrefix + strings.TrimSpace(profile.UserID)))
@@ -290,14 +312,18 @@ func BuildAnonymizedAIAnalysisPayload(
 				PushupsCount:     profile.PushupsCount,
 				SquatsCount:      profile.SquatsCount,
 			},
-			WeightHistory:   weightHistory,
-			ActivityHistory: activityHistory,
+			WeightHistory:    weightHistory,
+			ActivityHistory:  activityHistory,
+			NutritionSummary: resolvedNutritionSummary,
 		},
 	}, nil
 }
 
 // clampScore constrains a score to [0.0, 100.0] rounded to 2 decimal places.
 func clampScore(score float64) float64 {
+	if math.IsNaN(score) || math.IsInf(score, 0) {
+		return 0
+	}
 	if score < 0 {
 		return 0
 	}
@@ -305,6 +331,50 @@ func clampScore(score float64) float64 {
 		return 100
 	}
 	return roundToTwoDecimalPlaces(score)
+}
+
+// CalculateNutritionComponentScore computes the ADR-0006 nutrition pillar score (0-100)
+// from a rolling anonymized nutrition summary, returning nil when nutrition data is absent or unlogged.
+// Calorie adherence contributes 60% and protein/carbs/fats macro adherence contributes 40%.
+func CalculateNutritionComponentScore(summary *AnonymizedNutritionSummary) *float64 {
+	if summary == nil || summary.LoggedDays <= 0 || summary.CalorieTarget <= 0 {
+		return nil
+	}
+
+	deviationRatio := math.Abs(summary.AverageCalories-summary.CalorieTarget) / summary.CalorieTarget
+	calorieScore := 100.0
+	if deviationRatio > 0.10 {
+		calorieScore = math.Max(0.0, 100.0-((deviationRatio-0.10)*200.0))
+	}
+
+	type macroPair struct {
+		actual float64
+		target float64
+	}
+	macroPairs := []macroPair{
+		{actual: summary.AverageProtein, target: summary.ProteinTarget},
+		{actual: summary.AverageCarbs, target: summary.CarbsTarget},
+		{actual: summary.AverageFats, target: summary.FatsTarget},
+	}
+	macroItemScores := make([]float64, 0, len(macroPairs))
+	for _, pair := range macroPairs {
+		if pair.target > 0 {
+			macroDeviation := math.Abs(pair.actual-pair.target) / pair.target
+			macroItemScores = append(macroItemScores, clampScore(100.0-(macroDeviation*100.0)))
+		}
+	}
+
+	macroScore := 100.0
+	if len(macroItemScores) > 0 {
+		sum := 0.0
+		for _, itemScore := range macroItemScores {
+			sum += itemScore
+		}
+		macroScore = sum / float64(len(macroItemScores))
+	}
+
+	finalScore := clampScore((calorieScore * 0.6) + (macroScore * 0.4))
+	return &finalScore
 }
 
 // calculateBMIComponentScore scores a BMI value on a 0-100 scale (optimal around 18.5-24.9).
@@ -379,6 +449,40 @@ func countRecentWeeklyActivities(activities []models.ActivityEntry) (int, int) {
 	return recentSessions, totalMinutes
 }
 
+func longestActivityDayStreak(activities []models.ActivityEntry) int {
+	activeDays := make(map[int64]struct{})
+	for _, entry := range activities {
+		if !entry.RecordedAt.IsZero() {
+			activeDays[entry.RecordedAt.UTC().Unix()/86400] = struct{}{}
+		}
+	}
+	longest := 0
+	for day := range activeDays {
+		if _, hasPreviousDay := activeDays[day-1]; hasPreviousDay {
+			continue
+		}
+		streak := 1
+		for {
+			if _, hasNextDay := activeDays[day+int64(streak)]; !hasNextDay {
+				break
+			}
+			streak++
+		}
+		if streak > longest {
+			longest = streak
+		}
+	}
+	return longest
+}
+
+// formatWorkoutSummary builds the singular/plural workout-count fragment used in the weekly activity milestone.
+func formatWorkoutSummary(activityCount int) string {
+	if activityCount == 1 {
+		return "1 workout logged"
+	}
+	return fmt.Sprintf("%d workouts logged", activityCount)
+}
+
 // CalculateDeterministicWellnessAndMilestones computes the 4 Wellness Score components (0-100),
 // overall composite WellnessScore = round((BMIScore*0.3)+(ActivityScore*0.3)+(ProgressScore*0.2)+(HabitsScore*0.2), 2),
 // and goal/activity/habit milestones.
@@ -386,9 +490,15 @@ func CalculateDeterministicWellnessAndMilestones(
 	profile *models.HealthProfile,
 	weights []models.WeightEntry,
 	activities []models.ActivityEntry,
+	optionalNutritionSummary ...*AnonymizedNutritionSummary,
 ) (*WellnessCalculationResult, error) {
 	if profile == nil {
 		return nil, errors.New("health profile must not be nil")
+	}
+
+	var resolvedNutritionSummary *AnonymizedNutritionSummary
+	if len(optionalNutritionSummary) > 0 {
+		resolvedNutritionSummary = optionalNutritionSummary[0]
 	}
 
 	currentWeightKg := profile.CurrentWeightKg
@@ -489,9 +599,18 @@ func CalculateDeterministicWellnessAndMilestones(
 	}
 	habitsScore := clampScore(sleepScore + hydrationScore)
 
-	wellnessScore := roundToTwoDecimalPlaces(
-		(bmiScore * 0.3) + (activityScore * 0.3) + (progressScore * 0.2) + (habitsScore * 0.2),
-	)
+	nutritionScore := CalculateNutritionComponentScore(resolvedNutritionSummary)
+
+	var wellnessScore float64
+	if nutritionScore == nil {
+		wellnessScore = clampScore(
+			(bmiScore * 0.3) + (activityScore * 0.3) + (progressScore * 0.2) + (habitsScore * 0.2),
+		)
+	} else {
+		wellnessScore = clampScore(
+			(bmiScore * 0.25) + (activityScore * 0.25) + (progressScore * 0.15) + (habitsScore * 0.15) + (*nutritionScore * 0.20),
+		)
+	}
 
 	weightProgressPct := roundToTwoDecimalPlaces(weightProgressFraction * 100.0)
 	completedFivePctSteps := int(math.Floor(weightProgressPct / 5.0))
@@ -499,19 +618,30 @@ func CalculateDeterministicWellnessAndMilestones(
 	if nextFivePctTarget > 100 {
 		nextFivePctTarget = 100
 	}
+	activityStreakDays := longestActivityDayStreak(activities)
+
+	weightMilestoneTitle := fmt.Sprintf("Weight Goal Progress (%d%% Step)", completedFivePctSteps*5)
+	weightMilestoneDescription := fmt.Sprintf(
+		"Currently %.1f kg toward your %.1f kg goal (%.0f%% complete; next 5%% milestone at %d%%).",
+		currentWeightKg,
+		targetWeight,
+		weightProgressPct,
+		nextFivePctTarget,
+	)
+	if weightProgressPct >= 100.0 {
+		weightMilestoneTitle = "Target Weight Reached"
+		weightMilestoneDescription = fmt.Sprintf(
+			"You're at your %.1f kg goal weight! Keep up your routine to maintain it.",
+			targetWeight,
+		)
+	}
 
 	milestones := []WellnessMilestone{
 		{
-			ID:       "weight-5pct-step",
-			Category: "weight",
-			Title:    fmt.Sprintf("Weight Goal Progress (%d%% Step)", completedFivePctSteps*5),
-			Description: fmt.Sprintf(
-				"Progressed %.1f%% toward target weight (%.1f kg -> %.1f kg; next 5%% milestone at %d%%).",
-				weightProgressPct,
-				currentWeightKg,
-				targetWeight,
-				nextFivePctTarget,
-			),
+			ID:          "weight-5pct-step",
+			Category:    "weight",
+			Title:       weightMilestoneTitle,
+			Description: weightMilestoneDescription,
 			Achieved:    completedFivePctSteps >= 1 || weightProgressPct >= 100.0,
 			ProgressPct: weightProgressPct,
 		},
@@ -520,10 +650,10 @@ func CalculateDeterministicWellnessAndMilestones(
 			Category: "activity",
 			Title:    "Weekly Activity Consistency",
 			Description: fmt.Sprintf(
-				"Active %.0f of %d target weekly days (%d logged sessions).",
+				"%.0f of %d target active days this week (%s).",
 				effectiveActiveDays,
 				targetDays,
-				len(activities),
+				formatWorkoutSummary(len(activities)),
 			),
 			Achieved:    int(effectiveActiveDays) >= targetDays,
 			ProgressPct: clampScore((effectiveActiveDays / float64(targetDays)) * 100.0),
@@ -533,12 +663,20 @@ func CalculateDeterministicWellnessAndMilestones(
 			Category: "habits",
 			Title:    "Sleep & Hydration Balance",
 			Description: fmt.Sprintf(
-				"Logging %.1f hrs sleep and %.1f L water daily.",
+				"Profile baseline: %.1f hrs sleep & %.1f L water/day (target: 7+ hrs & 2+ L — edit in Profile).",
 				profile.SleepHours,
 				profile.WaterLiters,
 			),
 			Achieved:    profile.SleepHours >= 7.0 && profile.WaterLiters >= 2.0,
 			ProgressPct: habitsScore,
+		},
+		{
+			ID:          "activity-habit-streak",
+			Category:    "habits",
+			Title:       "Movement Habit Streak",
+			Description: fmt.Sprintf("Longest streak: %d consecutive active days. Reach 7 days for the weekly streak milestone.", activityStreakDays),
+			Achieved:    activityStreakDays >= 3,
+			ProgressPct: clampScore((float64(activityStreakDays) / 7.0) * 100.0),
 		},
 	}
 
@@ -550,6 +688,7 @@ func CalculateDeterministicWellnessAndMilestones(
 		ActivityScore:     activityScore,
 		ProgressScore:     progressScore,
 		HabitsScore:       habitsScore,
+		NutritionScore:    nutritionScore,
 		Milestones:        milestones,
 	}, nil
 }

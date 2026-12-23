@@ -4,15 +4,13 @@ Implements the second tier of NutriSync's Two-Tier PII Anonymization architectur
 (ADR-0003) before any user-supplied free text reaches Layer 2 LLM prompt construction.
 """
 
-from functools import lru_cache
 import re
-from typing import Dict, List, Optional, Tuple
+from functools import lru_cache
 
-from pydantic import BaseModel, Field
 import spacy
-from spacy.language import Language
-
+from pydantic import BaseModel, Field
 from schemas.analysis_schemas import AnonymizedUserMetrics
+from spacy.language import Language
 
 _EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _URL_PATTERN = re.compile(r"\b(?:https?://|www\.)\S+\b", re.IGNORECASE)
@@ -25,7 +23,7 @@ _TITLED_NAME_PATTERN = re.compile(
     r"\b(?:Dr\.|Mr\.|Mrs\.|Ms\.|Patient|Name[:\s])\s*([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b"
 )
 
-_CLINICAL_ENTITY_PATTERNS: List[Dict[str, str]] = [
+_CLINICAL_ENTITY_PATTERNS: list[dict[str, str]] = [
     {"label": "CONDITION", "pattern": "type 2 diabetes"},
     {"label": "CONDITION", "pattern": "type 1 diabetes"},
     {"label": "CONDITION", "pattern": "diabetes"},
@@ -49,24 +47,40 @@ _CLINICAL_ENTITY_PATTERNS: List[Dict[str, str]] = [
     {"label": "CONDITION", "pattern": "gout"},
 ]
 
-_RESTRICTION_TO_FORBIDDEN_DIETARY_TERMS: Dict[str, List[str]] = {
+_NUT_ALLERGY_TERMS: list[str] = [
+    "peanut", "peanuts", "peanut butter", "groundnut",
+    "almond", "almonds", "walnut", "walnuts", "cashew", "cashews",
+    "pecan", "pecans", "hazelnut", "hazelnuts", "pistachio", "pistachios",
+    "macadamia", "brazil nut", "pine nut", "tree nut", "mixed nuts",
+    "nutella", "marzipan", "praline",
+]
+
+_RESTRICTION_TO_FORBIDDEN_DIETARY_TERMS: dict[str, list[str]] = {
+    "nut_allergy": _NUT_ALLERGY_TERMS,
     "peanut": ["peanut", "peanuts", "peanut butter", "groundnut"],
-    "tree_nut": ["almond", "almonds", "walnut", "walnuts", "cashew", "cashews", "pecan", "hazelnut", "pistachio", "tree nut"],
-    "dairy": ["milk", "cheese", "yogurt", "butter", "cream", "whey", "casein", "lactose", "dairy"],
-    "lactose": ["milk", "cheese", "yogurt", "butter", "cream", "whey", "lactose", "dairy"],
+    "tree_nut": _NUT_ALLERGY_TERMS,
+    "dairy": ["milk", "cheese", "yogurt", "butter", "cream", "whey", "casein", "lactose", "ghee", "kefir", "dairy"],
+    "lactose": ["milk", "cheese", "yogurt", "butter", "cream", "whey", "lactose", "ghee", "dairy"],
     "gluten": ["wheat", "barley", "rye", "bread", "pasta", "gluten", "seitan", "couscous"],
     "celiac": ["wheat", "barley", "rye", "bread", "pasta", "gluten", "seitan", "couscous"],
-    "shellfish": ["shrimp", "crab", "lobster", "prawn", "oyster", "mussel", "clam", "scallop", "shellfish"],
-    "soy": ["soy", "soya", "tofu", "tempeh", "edamame", "soy sauce"],
-    "egg": ["egg", "eggs", "mayonnaise"],
-    "vegetarian": ["beef", "pork", "chicken", "turkey", "lamb", "fish", "salmon", "tuna", "bacon", "steak", "poultry", "meat"],
+    "shellfish": ["shrimp", "crab", "lobster", "prawn", "prawns", "oyster", "mussel", "clam", "scallop", "crayfish", "shellfish"],
+    "soy": ["soy", "soya", "tofu", "tempeh", "edamame", "miso", "soy sauce"],
+    "egg": ["egg", "eggs", "omelet", "omelette", "mayonnaise"],
+    "pescatarian": ["beef", "pork", "chicken", "turkey", "lamb", "bacon", "steak", "ham", "poultry", "meat"],
+    "vegetarian": [
+        "beef", "pork", "chicken", "turkey", "lamb", "fish", "salmon", "tuna",
+        "bacon", "steak", "ham", "poultry", "meat", "shrimp", "crab", "lobster",
+        "prawn", "prawns", "oyster", "mussel", "clam", "scallop", "shellfish", "seafood",
+    ],
     "vegan": [
         "beef", "pork", "chicken", "turkey", "lamb", "fish", "salmon", "tuna",
-        "bacon", "steak", "poultry", "meat", "egg", "eggs", "milk", "cheese",
-        "yogurt", "butter", "honey", "whey", "dairy",
+        "bacon", "steak", "ham", "poultry", "meat", "shrimp", "crab", "lobster",
+        "prawn", "prawns", "oyster", "mussel", "clam", "scallop", "shellfish", "seafood",
+        "egg", "eggs", "omelet", "omelette", "mayonnaise",
+        "milk", "cheese", "yogurt", "butter", "cream", "ghee", "kefir", "honey", "whey", "casein", "lactose", "dairy", "gelatin", "lard",
     ],
-    "halal": ["pork", "bacon", "ham", "alcohol", "wine", "beer"],
-    "kosher": ["pork", "bacon", "ham", "shellfish", "shrimp", "crab", "lobster"],
+    "halal": ["pork", "bacon", "ham", "prosciutto", "pepperoni", "salami", "lard", "alcohol", "wine", "beer"],
+    "kosher": ["pork", "bacon", "ham", "shellfish", "shrimp", "crab", "lobster", "prawn", "oyster", "clam"],
     "low_sodium": ["high-sodium", "salty snacks", "cured meat", "soy sauce", "processed deli meat"],
     "low_sugar": ["sugary soda", "candy", "refined sugar", "pastry", "syrup"],
     "diabetes": ["sugary soda", "candy", "refined sugar", "pastry", "syrup"],
@@ -74,7 +88,7 @@ _RESTRICTION_TO_FORBIDDEN_DIETARY_TERMS: Dict[str, List[str]] = {
     "gout": ["organ meat", "shellfish", "beer", "high-purine"],
 }
 
-_CONDITION_TO_FORBIDDEN_EXERCISE_TERMS: Dict[str, List[str]] = {
+_CONDITION_TO_FORBIDDEN_EXERCISE_TERMS: dict[str, list[str]] = {
     "knee": ["deep squats", "box jumps", "plyometrics", "high-impact running", "sprinting", "jumping lunges"],
     "joint": ["box jumps", "plyometrics", "high-impact running"],
     "back": ["heavy deadlifts", "barbell squats", "high-impact twisting"],
@@ -90,12 +104,12 @@ class Layer1ClinicalExtractionResult(BaseModel):
     """Structured output of Layer 1 PII scrubbing and clinical constraint extraction."""
 
     scrubbed_medical_conditions: str = ""
-    detected_pii_categories: List[str] = Field(default_factory=list)
-    normalized_restrictions: List[str] = Field(default_factory=list)
-    extracted_conditions: List[str] = Field(default_factory=list)
-    forbidden_terms: List[str] = Field(default_factory=list)
-    dietary_constraints: List[str] = Field(default_factory=list)
-    exercise_constraints: List[str] = Field(default_factory=list)
+    detected_pii_categories: list[str] = Field(default_factory=list)
+    normalized_restrictions: list[str] = Field(default_factory=list)
+    extracted_conditions: list[str] = Field(default_factory=list)
+    forbidden_terms: list[str] = Field(default_factory=list)
+    dietary_constraints: list[str] = Field(default_factory=list)
+    exercise_constraints: list[str] = Field(default_factory=list)
 
 
 @lru_cache(maxsize=1)
@@ -118,8 +132,8 @@ def load_spacy_nlp_pipeline() -> Language:
 
 def scrub_residual_pii_from_free_text(
     raw_text: str,
-    nlp: Optional[Language] = None,
-) -> Tuple[str, List[str]]:
+    nlp: Language | None = None,
+) -> tuple[str, list[str]]:
     """Scrub residual PII (emails, phones, URLs, IDs, handles, and names) from free text."""
     cleaned = (raw_text or "").strip()
     if not cleaned:
@@ -171,13 +185,14 @@ def _normalize_token(raw_token: str) -> str:
 
 
 def build_forbidden_terms_from_restrictions_and_conditions(
-    restrictions: List[str],
+    restrictions: list[str],
     scrubbed_medical_conditions: str,
-    nlp: Optional[Language] = None,
-) -> Tuple[List[str], List[str], List[str], List[str], List[str]]:
-    """Map restrictions and scrubbed medical conditions into deterministic forbidden terms."""
-    normalized_restrictions: List[str] = []
-    extracted_conditions: List[str] = []
+    nlp: Language | None = None,
+    preferences: list[str] | None = None,
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    """Map restrictions, dietary exclusion preferences, and scrubbed medical conditions into forbidden terms."""
+    normalized_restrictions: list[str] = []
+    extracted_conditions: list[str] = []
     forbidden_terms: set[str] = set()
     dietary_constraints: set[str] = set()
     exercise_constraints: set[str] = set()
@@ -206,6 +221,17 @@ def build_forbidden_terms_from_restrictions_and_conditions(
             if readable_term:
                 forbidden_terms.add(readable_term)
                 dietary_constraints.add(normalized)
+
+    for raw_preference in preferences or []:
+        normalized_pref = _normalize_token(raw_preference)
+        if not normalized_pref:
+            continue
+        for key, terms in _RESTRICTION_TO_FORBIDDEN_DIETARY_TERMS.items():
+            if key in normalized_pref:
+                forbidden_terms.update(terms)
+                dietary_constraints.add(key)
+                if normalized_pref not in normalized_restrictions:
+                    normalized_restrictions.append(normalized_pref)
 
     pipeline = nlp if nlp is not None else load_spacy_nlp_pipeline()
     if scrubbed_medical_conditions:
@@ -257,6 +283,7 @@ def extract_clinical_constraints_and_scrub_pii(
         restrictions=user_metrics.restrictions,
         scrubbed_medical_conditions=scrubbed_conditions,
         nlp=nlp,
+        preferences=user_metrics.preferences,
     )
     return Layer1ClinicalExtractionResult(
         scrubbed_medical_conditions=scrubbed_conditions,

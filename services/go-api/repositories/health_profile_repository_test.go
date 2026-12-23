@@ -21,10 +21,10 @@ func TestNewGormHealthProfileRepositoryValidatesDatabaseConnection(testingInstan
 		testingInstance.Fatalf("expected NewGormHealthProfileRepository to succeed, got: %v", initErr)
 	}
 
-	var repoInterface HealthProfileRepository = repository
-	if repoInterface == nil {
+	if repository == nil {
 		testingInstance.Fatal("expected non-nil HealthProfileRepository")
 	}
+	var _ HealthProfileRepository = repository
 }
 
 // TestGormHealthProfileRepositoryMethodsValidationAndDryRunExecution verifies FindHealthProfileByUserID,
@@ -90,6 +90,61 @@ func TestGormHealthProfileRepositoryMethodsValidationAndDryRunExecution(testingI
 		testingInstance.Fatalf("expected dry-run ListWeightEntriesByUserID to succeed, got: %v", listWeightErr)
 	}
 
+	updatedWeightEntry := &models.WeightEntry{
+		UserID:     "user-1",
+		WeightKg:   62.5,
+		RawValue:   62.5,
+		RawUnit:    "kg",
+		RecordedAt: time.Now().UTC(),
+	}
+	if _, err := repository.UpdateWeightEntryForUser(ctx, "user-1", "weight-1", nil); err == nil {
+		testingInstance.Fatal("expected error when updated weight entry is nil")
+	}
+	if _, err := repository.UpdateWeightEntryForUser(ctx, "", "weight-1", updatedWeightEntry); err == nil {
+		testingInstance.Fatal("expected error when userID is empty in UpdateWeightEntryForUser")
+	}
+	if _, err := repository.UpdateWeightEntryForUser(ctx, "user-1", " ", updatedWeightEntry); err == nil {
+		testingInstance.Fatal("expected error when entryID is blank in UpdateWeightEntryForUser")
+	}
+	if _, err := repository.UpdateWeightEntryForUser(ctx, "user-1", "weight-1", &models.WeightEntry{UserID: "user-1"}); err == nil {
+		testingInstance.Fatal("expected error when weight entry RecordedAt is zero in UpdateWeightEntryForUser")
+	}
+	if updatedWeight, updateWeightErr := repository.UpdateWeightEntryForUser(ctx, "user-1", "weight-1", updatedWeightEntry); updateWeightErr != nil || updatedWeight != nil {
+		testingInstance.Fatalf("expected dry-run UpdateWeightEntryForUser to return (nil, nil), got entry=%+v err=%v", updatedWeight, updateWeightErr)
+	}
+
+	if _, err := repository.DeleteWeightEntryForUser(ctx, "", "weight-1"); err == nil {
+		testingInstance.Fatal("expected error when userID is empty in DeleteWeightEntryForUser")
+	}
+	if _, err := repository.DeleteWeightEntryForUser(ctx, "user-1", " "); err == nil {
+		testingInstance.Fatal("expected error when entryID is blank in DeleteWeightEntryForUser")
+	}
+	if deleted, deleteWeightErr := repository.DeleteWeightEntryForUser(ctx, "user-1", "weight-1"); deleteWeightErr != nil || deleted {
+		testingInstance.Fatalf("expected dry-run DeleteWeightEntryForUser to return (false, nil), got deleted=%v err=%v", deleted, deleteWeightErr)
+	}
+
+	if err := repository.UpdateHealthProfileCurrentWeightForUser(ctx, "", 65.0); err == nil {
+		testingInstance.Fatal("expected error when userID is empty in UpdateHealthProfileCurrentWeightForUser")
+	}
+	if err := repository.UpdateHealthProfileCurrentWeightForUser(ctx, "user-1", 0); err == nil {
+		testingInstance.Fatal("expected error when currentWeightKg is non-positive in UpdateHealthProfileCurrentWeightForUser")
+	}
+	if updateCurrentWeightErr := repository.UpdateHealthProfileCurrentWeightForUser(ctx, "user-1", 65.0); updateCurrentWeightErr != nil {
+		testingInstance.Fatalf("expected dry-run UpdateHealthProfileCurrentWeightForUser to succeed, got: %v", updateCurrentWeightErr)
+	}
+
+	if err := repository.UpdateHealthProfileDietaryPreferencesAndRestrictionsForUser(ctx, "", `[]`, `[]`); err == nil {
+		testingInstance.Fatal("expected error when userID is empty in UpdateHealthProfileDietaryPreferencesAndRestrictionsForUser")
+	}
+	if updateDietaryPrefsErr := repository.UpdateHealthProfileDietaryPreferencesAndRestrictionsForUser(
+		ctx,
+		"user-1",
+		`["vegetarian"]`,
+		`["gluten_free"]`,
+	); updateDietaryPrefsErr != nil {
+		testingInstance.Fatalf("expected dry-run UpdateHealthProfileDietaryPreferencesAndRestrictionsForUser to succeed, got: %v", updateDietaryPrefsErr)
+	}
+
 	if err := repository.CreateActivityEntry(ctx, nil); err == nil {
 		testingInstance.Fatal("expected error when activity entry is nil in CreateActivityEntry")
 	}
@@ -116,6 +171,40 @@ func TestGormHealthProfileRepositoryMethodsValidationAndDryRunExecution(testingI
 
 	if _, listActErr := repository.ListActivityEntriesByUserID(ctx, "user-1"); listActErr != nil {
 		testingInstance.Fatalf("expected dry-run ListActivityEntriesByUserID to succeed, got: %v", listActErr)
+	}
+
+	updatedActivityEntry := &models.ActivityEntry{
+		UserID:          "user-1",
+		ExerciseType:    "strength",
+		DurationMinutes: 60,
+		Intensity:       "high",
+		Notes:           "updated",
+		RecordedAt:      time.Now().UTC(),
+	}
+	if _, err := repository.UpdateActivityEntryForUser(ctx, "user-1", "activity-1", nil); err == nil {
+		testingInstance.Fatal("expected error when updated activity entry is nil")
+	}
+	if _, err := repository.UpdateActivityEntryForUser(ctx, "", "activity-1", updatedActivityEntry); err == nil {
+		testingInstance.Fatal("expected error when userID is empty in UpdateActivityEntryForUser")
+	}
+	if _, err := repository.UpdateActivityEntryForUser(ctx, "user-1", " ", updatedActivityEntry); err == nil {
+		testingInstance.Fatal("expected error when entryID is blank in UpdateActivityEntryForUser")
+	}
+	if _, err := repository.UpdateActivityEntryForUser(ctx, "user-1", "activity-1", &models.ActivityEntry{UserID: "user-1"}); err == nil {
+		testingInstance.Fatal("expected error when activity RecordedAt is zero in UpdateActivityEntryForUser")
+	}
+	if updatedActivity, updateActivityErr := repository.UpdateActivityEntryForUser(ctx, "user-1", "activity-1", updatedActivityEntry); updateActivityErr != nil || updatedActivity != nil {
+		testingInstance.Fatalf("expected dry-run UpdateActivityEntryForUser to return (nil, nil), got entry=%+v err=%v", updatedActivity, updateActivityErr)
+	}
+
+	if _, err := repository.DeleteActivityEntryForUser(ctx, "", "activity-1"); err == nil {
+		testingInstance.Fatal("expected error when userID is empty in DeleteActivityEntryForUser")
+	}
+	if _, err := repository.DeleteActivityEntryForUser(ctx, "user-1", " "); err == nil {
+		testingInstance.Fatal("expected error when entryID is blank in DeleteActivityEntryForUser")
+	}
+	if deleted, deleteActivityErr := repository.DeleteActivityEntryForUser(ctx, "user-1", "activity-1"); deleteActivityErr != nil || deleted {
+		testingInstance.Fatalf("expected dry-run DeleteActivityEntryForUser to return (false, nil), got deleted=%v err=%v", deleted, deleteActivityErr)
 	}
 
 	if err := repository.CreateWellnessSnapshot(ctx, nil); err == nil {

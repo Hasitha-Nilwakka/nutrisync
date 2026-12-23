@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Italian cuisine">
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="#EAF6F1"/>
+  <path d="M12 42a20 20 0 0 0 40 0Z" fill="#0E84B5"/>
+  <path d="M16 42a16 16 0 0 0 32 0Z" fill="#E8925A"/>
+  <path d="M20 42c2-4 6-6 12-6s10 2 12 6c-2 4-6 6-12 6s-10-2-12-6Z" fill="#DFF5EC"/>
+  <path d="M52 14l-2 22" stroke="#18A999" stroke-width="3" stroke-linecap="round"/>
+  <path d="M50 14l-2-3M54 14l-2-3" stroke="#18A999" stroke-width="2.5" stroke-linecap="round"/>
+</svg>

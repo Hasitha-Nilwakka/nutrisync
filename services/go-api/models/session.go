@@ -7,16 +7,17 @@ import "time"
 // Session represents an authenticated user session persisted in the "sessions" table.
 // Linked to User and a chain of RefreshToken records via foreign keys with ON DELETE CASCADE.
 type Session struct {
-	ID            string         `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	UserID        string         `gorm:"column:user_id;type:uuid;not null;index" json:"userId"`
-	User          User           `gorm:"foreignKey:UserID;references:ID;constraint:OnDelete:CASCADE" json:"-"`
-	RefreshTokens []RefreshToken `gorm:"foreignKey:SessionID;references:ID;constraint:OnDelete:CASCADE" json:"-"`
-	UserAgent     *string        `gorm:"column:user_agent" json:"userAgent,omitempty"`
-	IPAddress     *string        `gorm:"column:ip_address" json:"ipAddress,omitempty"`
-	Revoked       bool           `gorm:"column:revoked;default:false;not null" json:"revoked"`
-	CreatedAt     time.Time      `gorm:"column:created_at;autoCreateTime" json:"createdAt"`
-	UpdatedAt     time.Time      `gorm:"column:updated_at;autoUpdateTime" json:"updatedAt"`
-	ExpiresAt     time.Time      `gorm:"column:expires_at;not null" json:"expiresAt"`
+	ID             string         `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	UserID         string         `gorm:"column:user_id;type:uuid;not null;index" json:"userId"`
+	User           User           `gorm:"foreignKey:UserID;references:ID;constraint:OnDelete:CASCADE" json:"-"`
+	RefreshTokens  []RefreshToken `gorm:"foreignKey:SessionID;references:ID;constraint:OnDelete:CASCADE" json:"-"`
+	UserAgent      *string        `gorm:"column:user_agent" json:"userAgent,omitempty"`
+	IPAddress      *string        `gorm:"column:ip_address" json:"ipAddress,omitempty"`
+	Revoked        bool           `gorm:"column:revoked;default:false;not null" json:"revoked"`
+	CreatedAt      time.Time      `gorm:"column:created_at;autoCreateTime" json:"createdAt"`
+	UpdatedAt      time.Time      `gorm:"column:updated_at;autoUpdateTime" json:"updatedAt"`
+	LastActivityAt time.Time      `gorm:"column:last_activity_at;not null;default:CURRENT_TIMESTAMP;index" json:"lastActivityAt"`
+	ExpiresAt      time.Time      `gorm:"column:expires_at;not null" json:"expiresAt"`
 }
 
 // TableName specifies the PostgreSQL table name for Session records.

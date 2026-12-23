@@ -1,23 +1,29 @@
-// HowItWorksSection outlines the 3-step NutriSync user journey from onboarding
-// and biometric logging to guardrailed AI nutrition insights.
+// HowItWorksSection outlines the 4-step NutriSync user journey from onboarding and
+// AI meal planning to daily macro/micronutrient tracking and evolving AI insights.
 const STEPS = [
   {
     step: "01",
-    title: "Create Your Health Profile",
+    title: "Profile & Nutrition Targets",
     description:
-      "Confirm GDPR consent, set your primary wellness goal, and record baseline height, weight, and dietary restrictions.",
+      "Confirm GDPR consent, record baseline biometrics, and pick from 16 diets, 12+ allergies, and AI-suggested calorie & macro targets.",
   },
   {
     step: "02",
-    title: "Log Daily Weight & Activity",
+    title: "Generate Meal Plans & Lists",
     description:
-      "Capture check-ins in metric or imperial units. NutriSync normalizes every entry and updates your 7-day and 30-day trend slopes.",
+      "Build 5-step daily or weekly plans grounded in 560+ RAG recipes, swap meals or pick alternatives, and generate categorized grocery lists.",
   },
   {
     step: "03",
-    title: "Sync Guardrailed AI Insights",
+    title: "Track Macros & Micronutrients",
     description:
-      "Receive actionable nutrition and habit guidance filtered against your medical restrictions and anchored to your Wellness Score.",
+      "Log meals from your plan or manually, monitor daily calorie deficit/surplus trends, and review 9-nutrient RDA coverage.",
+  },
+  {
+    step: "04",
+    title: "Evolve with AI Insights",
+    description:
+      "Watch your 5-pillar Wellness Score update live while swaps, ratings, and feedback personalize future recommendations.",
   },
 ] as const
 
@@ -37,11 +43,11 @@ export function HowItWorksSection() {
             id="how-it-works-heading"
             className="mt-2 text-2xl font-bold tracking-tight text-foreground sm:text-3xl"
           >
-            From Baseline Biometrics to Daily Clarity
+            From Baseline Biometrics to Daily Meal Clarity
           </h2>
         </div>
 
-        <ol className="mt-10 grid grid-cols-1 gap-6 md:grid-cols-3">
+        <ol className="mt-10 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
           {STEPS.map((item) => (
             <li
               key={item.step}

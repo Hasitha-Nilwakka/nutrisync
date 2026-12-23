@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"nutrysync/go-api/models"
+	"nutrysync/go-api/security"
 )
 
 // ErrRefreshTokenAlreadyRotated indicates a refresh token was already revoked or rotated by a concurrent/prior request.
@@ -24,9 +26,32 @@ type UserSessionRepository interface {
 	RotateRefreshTokenInTransaction(ctx context.Context, currentTokenID string, newRefreshToken *models.RefreshToken) error
 	RevokeSessionAndAllRefreshTokens(ctx context.Context, sessionID string) error
 	FindSessionByID(ctx context.Context, sessionID string) (*models.Session, error)
+	TouchSessionActivity(ctx context.Context, sessionID string, activeAt time.Time) error
 	AcceptUserGDPRConsent(ctx context.Context, userID string) error
 	DeleteUnconsentedUserAndAccounts(ctx context.Context, userID string) error
 	DeleteAuthenticatedUserAccountAndAllData(ctx context.Context, userID string) error
+}
+
+// TouchSessionActivity records authenticated user activity for inactivity-timeout enforcement.
+func (repository *GormUserSessionRepository) TouchSessionActivity(
+	ctx context.Context,
+	sessionID string,
+	activeAt time.Time,
+) error {
+	if repository == nil || repository.databaseConnection == nil {
+		return errors.New("database connection must not be nil")
+	}
+	trimmedSessionID := strings.TrimSpace(sessionID)
+	if trimmedSessionID == "" {
+		return errors.New("session ID must not be empty")
+	}
+	if activeAt.IsZero() {
+		return errors.New("activity timestamp must not be zero")
+	}
+	return repository.databaseConnection.WithContext(ctx).
+		Model(&models.Session{}).
+		Where("id = ? AND revoked = ?", trimmedSessionID, false).
+		Update("last_activity_at", activeAt.UTC()).Error
 }
 
 // TwoFactorRepository defines the persistence operations required for configuring, enabling,
@@ -186,7 +211,18 @@ func (repository *GormUserSessionRepository) RotateRefreshTokenInTransaction(
 		updateResult := transactionDB.Model(&models.RefreshToken{}).
 			Where("id = ? AND revoked = ?", trimmedCurrentTokenID, false).
 			Updates(rotationUpdates)
-		return updateResult.Error
+		if updateResult.Error != nil {
+			return updateResult.Error
+		}
+
+		// Touch session activity atomically inside the same transaction as token rotation.
+		currentTimeUTC := time.Now().UTC()
+		return transactionDB.Model(&models.Session{}).
+			Where("id = ? AND revoked = ?", lockedToken.SessionID, false).
+			Updates(map[string]any{
+				"last_activity_at": currentTimeUTC,
+				"updated_at":       currentTimeUTC,
+			}).Error
 	})
 }
 
@@ -391,11 +427,19 @@ func (repository *GormUserSessionRepository) SetPendingTwoFactorSecret(
 	if trimmedSecret == "" {
 		return errors.New("two-factor pending secret must not be empty")
 	}
+	persistedSecret := trimmedSecret
+	if security.EncryptionEnabled() {
+		var encryptionError error
+		persistedSecret, encryptionError = security.EncryptString(trimmedSecret)
+		if encryptionError != nil {
+			return encryptionError
+		}
+	}
 
 	return repository.databaseConnection.WithContext(ctx).
 		Model(&models.User{}).
 		Where("id = ?", trimmedUserID).
-		Update("two_factor_pending_secret", trimmedSecret).Error
+		Update("two_factor_pending_secret", persistedSecret).Error
 }
 
 // EnableTwoFactorAuthentication promotes two_factor_pending_secret to two_factor_secret, clears two_factor_pending_secret,

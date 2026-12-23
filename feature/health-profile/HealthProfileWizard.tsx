@@ -3,10 +3,10 @@
 // and inline/toast error feedback without full-page reloads.
 "use client"
 
-import { useState } from "react"
+import { useState, type KeyboardEvent } from "react"
 import axios from "axios"
 import { useRouter } from "next/navigation"
-import { useForm, useWatch } from "react-hook-form"
+import { useForm, useWatch, type FieldErrors } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { Sparkles, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -90,6 +90,20 @@ function formatOptionLabel(value: string): string {
     .join(" ")
 }
 
+// Extracts the first human-readable message from a react-hook-form field error,
+// narrowing the union error type without resorting to `any`.
+function getFirstFieldErrorMessage(fieldError: unknown): string | undefined {
+  if (
+    fieldError !== null &&
+    typeof fieldError === "object" &&
+    "message" in fieldError &&
+    typeof (fieldError as { message: unknown }).message === "string"
+  ) {
+    return (fieldError as { message: string }).message
+  }
+  return undefined
+}
+
 export default function HealthProfileWizard() {
   const router = useRouter()
   const [currentStep, setCurrentStep] = useState<number>(1)
@@ -164,8 +178,24 @@ export default function HealthProfileWizard() {
     const fieldsToValidate = STEP_FIELD_NAMES[currentStep]
     const isStepValid = await trigger(fieldsToValidate)
     if (isStepValid && currentStep < 4) {
+      // Clear any pre-existing inline errors on the incoming step so freshly entered
+      // fields never show premature validation messages.
+      clearErrors(STEP_FIELD_NAMES[currentStep + 1])
       setCurrentStep((prev) => prev + 1)
     }
+  }
+
+  const handleFormKeyDown = (event: KeyboardEvent<HTMLFormElement>) => {
+    // Guard against implicit form submission via Enter on Steps 1-3. Allow Enter
+    // inside the medical conditions textarea and on any button (e.g. Next/Back).
+    if (event.key !== "Enter" || currentStep >= 4) {
+      return
+    }
+    const target = event.target as HTMLElement | null
+    if (target instanceof HTMLTextAreaElement || target?.closest("button")) {
+      return
+    }
+    event.preventDefault()
   }
 
   const handlePreviousStep = () => {
@@ -175,16 +205,45 @@ export default function HealthProfileWizard() {
     }
   }
 
+  const handleInvalidSubmit = (validationErrors: FieldErrors<HealthProfileFormData>) => {
+    // Surface validation failures instead of failing silently: find the earliest step
+    // containing an error, navigate back to it, and surface the first error message.
+    const invalidFieldNames = new Set(Object.keys(validationErrors))
+    let earliestErrorStep = 4
+    let firstErrorMessage = "Please review your profile before completing."
+    for (let step = 1; step <= 4; step += 1) {
+      const firstInvalidField = STEP_FIELD_NAMES[step].find((fieldName) =>
+        invalidFieldNames.has(fieldName)
+      )
+      if (firstInvalidField) {
+        earliestErrorStep = step
+        firstErrorMessage =
+          getFirstFieldErrorMessage(validationErrors[firstInvalidField]) ?? firstErrorMessage
+        break
+      }
+    }
+    setCurrentStep(earliestErrorStep)
+    setError("root", { message: firstErrorMessage })
+    showAPIResponseToast({
+      type: "error",
+      title: "Validation Error",
+      message: firstErrorMessage,
+    })
+  }
+
   const onSubmit = async (data: HealthProfileFormData) => {
     clearErrors("root")
     try {
-      await axios.post("/api/health/profile", data)
+      await axios.post("/api/health/profile", data, { withCredentials: true })
       showAPIResponseToast({
         type: "success",
         title: "Health profile saved",
         message: "Your health profile and baseline metrics have been saved.",
       })
       router.refresh()
+      if (window.location.pathname !== "/dashboard") {
+        router.push("/dashboard")
+      }
     } catch (error) {
       const apiErrorMessage = axios.isAxiosError(error)
         ? error.response?.data?.message || "Failed to save health profile. Please check your inputs."
@@ -241,7 +300,12 @@ export default function HealthProfileWizard() {
 
         <FieldSeparator />
 
-        <form key={formInstanceKey} className="mt-4" onSubmit={handleSubmit(onSubmit)}>
+        <form
+          key={formInstanceKey}
+          className="mt-4"
+          onSubmit={handleSubmit(onSubmit, handleInvalidSubmit)}
+          onKeyDown={handleFormKeyDown}
+        >
           {currentStep === 1 && (
             <FieldSet>
               <FieldLegend>Step 1: Demographics &amp; Physical Metrics</FieldLegend>
@@ -763,11 +827,11 @@ export default function HealthProfileWizard() {
             </Button>
 
             {currentStep < 4 ? (
-              <Button type="button" onClick={handleNextStep}>
+              <Button key="wizard-next-step" type="button" onClick={handleNextStep}>
                 Next
               </Button>
             ) : (
-              <Button type="submit" disabled={isSubmitting}>
+              <Button key="wizard-submit-profile" type="submit" disabled={isSubmitting}>
                 {isSubmitting && <Spinner />}
                 {isSubmitting ? "Saving Profile..." : "Complete Profile"}
               </Button>

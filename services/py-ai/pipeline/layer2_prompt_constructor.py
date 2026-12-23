@@ -6,12 +6,12 @@ Raw unbounded weight_history and activity_history arrays are never injected.
 """
 
 import json
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Literal
 
 from pydantic import BaseModel
+from schemas.analysis_schemas import AnonymizedUserMetrics, WellnessCalculationResult
 
 from pipeline.layer1_scispacy_extractor import Layer1ClinicalExtractionResult
-from schemas.analysis_schemas import AnonymizedUserMetrics, WellnessCalculationResult
 
 PromptStrategy = Literal["few_shot", "zero_shot"]
 
@@ -21,7 +21,7 @@ _SYSTEM_PROMPT = (
     "\"recommendations\": [{\"title\": str, \"category\": str, \"priority\": \"high|medium|low\", "
     "\"action\": str, \"expected_impact\": str}], \"weekly_summary\": str, \"monthly_summary\": str}. "
     "Rules: (1) Base all numbers strictly on the provided deterministic metrics and trends. "
-    "(2) Align recommendations with primary_goal. "
+    "(2) Include at least one concrete nutrition/meal recommendation and one activity/habit recommendation aligned with primary_goal. "
     "(3) NEVER recommend any item or exercise listed in forbidden_terms. "
     "(4) Do not invent medical diagnoses or include any personal identifiers."
 )
@@ -34,13 +34,13 @@ class ConstructedLlamaPrompt(BaseModel):
     system_prompt: str
     user_prompt: str
     formatted_llama_prompt: str
-    messages: List[Dict[str, str]]
+    messages: list[dict[str, str]]
 
 
 def select_prompt_strategy(
     user_metrics: AnonymizedUserMetrics,
-    compacted_trends: Dict[str, Any],
-    requested_strategy: Optional[str] = None,
+    compacted_trends: dict[str, Any],
+    requested_strategy: str | None = None,
 ) -> PromptStrategy:
     """Select between 'few_shot' and 'zero_shot' prompting based on context richness."""
     if requested_strategy in ("few_shot", "zero_shot"):
@@ -97,7 +97,7 @@ def build_few_shot_examples_block() -> str:
 def format_compacted_metrics_summary(
     user_metrics: AnonymizedUserMetrics,
     wellness_result: WellnessCalculationResult,
-    compacted_trends: Dict[str, Any],
+    compacted_trends: dict[str, Any],
     layer1_result: Layer1ClinicalExtractionResult,
 ) -> str:
     """Format anonymized biometrics, wellness scores, compacted trends, and Layer 1 constraints."""
@@ -136,9 +136,9 @@ def format_compacted_metrics_summary(
 def construct_llama_prompt_payload(
     user_metrics: AnonymizedUserMetrics,
     wellness_result: WellnessCalculationResult,
-    compacted_trends: Dict[str, Any],
+    compacted_trends: dict[str, Any],
     layer1_result: Layer1ClinicalExtractionResult,
-    requested_strategy: Optional[str] = None,
+    requested_strategy: str | None = None,
 ) -> ConstructedLlamaPrompt:
     """Build the complete Layer 2 LLaMA chat messages and formatted prompt string."""
     strategy = select_prompt_strategy(

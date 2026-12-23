@@ -3,7 +3,6 @@
 import json
 
 from fastapi.testclient import TestClient
-
 from main import app, get_python_service_health_status
 
 client = TestClient(app)

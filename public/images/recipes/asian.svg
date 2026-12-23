@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Asian cuisine">
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="#EAF6F1"/>
+  <path d="M12 42a20 20 0 0 0 40 0Z" fill="#18A999"/>
+  <path d="M16 42a16 16 0 0 0 32 0Z" fill="#DFF5EC"/>
+  <path d="M22 42c2-6 6-9 10-9s8 3 10 9c-2 6-6 9-10 9s-8-3-10-9Z" fill="#43B047"/>
+  <path d="M42 8l4 34M50 8l4 34" stroke="#0E84B5" stroke-width="3" stroke-linecap="round"/>
+</svg>

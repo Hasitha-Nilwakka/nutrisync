@@ -90,6 +90,13 @@ func (repository *inMemoryTwoFactorRepository) FindSessionByID(
 	return nil, nil
 }
 
+func (repository *inMemoryTwoFactorRepository) TouchSessionActivity(ctx context.Context, sessionID string, activeAt time.Time) error {
+	if session, exists := repository.sessionsByID[sessionID]; exists {
+		session.LastActivityAt = activeAt
+	}
+	return nil
+}
+
 func (repository *inMemoryTwoFactorRepository) AcceptUserGDPRConsent(ctx context.Context, userID string) error {
 	if user, exists := repository.usersByID[userID]; exists {
 		user.Consented = true

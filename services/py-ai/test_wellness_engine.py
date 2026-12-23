@@ -1,16 +1,16 @@
 """Unit tests for the deterministic Wellness Score, milestone, and Pandas/NumPy compaction engine."""
 
-from datetime import datetime, timedelta, timezone
 import math
+from datetime import UTC, datetime, timedelta
 
 import pytest
-
 from analytics.wellness_engine import (
     calculate_bmi_and_classification,
     calculate_bmi_component_score,
     calculate_composite_wellness_score,
     calculate_deterministic_wellness_and_milestones,
     calculate_habits_component_score,
+    calculate_nutrition_component_score,
     calculate_progress_component_score,
     clamp_score_to_hundred_scale,
     compact_historical_metrics_for_ai_context,
@@ -19,6 +19,7 @@ from schemas.analysis_schemas import (
     AnonymizedActivityHistoryPoint,
     AnonymizedCurrentState,
     AnonymizedFitnessAssessment,
+    AnonymizedNutritionSummary,
     AnonymizedTargetState,
     AnonymizedUserMetrics,
     AnonymizedWeightHistoryPoint,
@@ -129,11 +130,12 @@ def test_deterministic_wellness_parity_with_go_fixture_and_camel_case_serializat
     assert initial_result.wellness_score == expected_initial_composite
     assert initial_result.bmi == 25.31
     assert initial_result.bmi_classification == "overweight"
-    assert len(initial_result.milestones) == 3
+    assert len(initial_result.milestones) == 4
     assert [m.id for m in initial_result.milestones] == [
         "weight-5pct-step",
         "weekly-activity-target",
         "daily-habits-consistency",
+        "activity-habit-streak",
     ]
 
     # Verify camelCase serialization matches Go's json tags
@@ -142,7 +144,7 @@ def test_deterministic_wellness_parity_with_go_fixture_and_camel_case_serializat
     assert "wellnessScore" in dumped
     assert "progressPct" in dumped["milestones"][0]
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     activities = [
         AnonymizedActivityHistoryPoint(
             exercise_type="running",
@@ -180,6 +182,8 @@ def test_deterministic_wellness_parity_with_go_fixture_and_camel_case_serializat
     assert updated_result.wellness_score > initial_result.wellness_score
     assert updated_result.milestones[1].achieved is True
     assert updated_result.milestones[2].achieved is True
+    assert updated_result.milestones[3].achieved is True
+    assert "4 consecutive active days" in updated_result.milestones[3].description
 
 
 def test_compact_historical_metrics_empty_and_single_point() -> None:
@@ -191,7 +195,7 @@ def test_compact_historical_metrics_empty_and_single_point() -> None:
     assert empty_summary["activity_trends"]["sessions_7d"] == 0
     assert empty_summary["activity_trends"]["dominant_exercise_type"] == "none"
 
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
     single_summary = compact_historical_metrics_for_ai_context(
         weight_history=[AnonymizedWeightHistoryPoint(weight_kg=80.0, recorded_at=now_iso)],
         activity_history=[
@@ -214,7 +218,7 @@ def test_compact_historical_metrics_empty_and_single_point() -> None:
 
 def test_compact_historical_metrics_multi_week_trends_and_sorting() -> None:
     """Verifies 7d/30d moving averages, net deltas, and negative linear slope on unsorted multi-week data."""
-    base_time = datetime(2026, 10, 1, 8, 0, tzinfo=timezone.utc)
+    base_time = datetime(2026, 10, 1, 8, 0, tzinfo=UTC)
     # Unsorted entries spanning 25 days with steady -0.2 kg/day loss
     unsorted_weights = [
         AnonymizedWeightHistoryPoint(weight_kg=76.0, recorded_at=(base_time + timedelta(days=20)).isoformat()),
@@ -261,3 +265,174 @@ def test_compact_historical_metrics_multi_week_trends_and_sorting() -> None:
     assert act["minutes_30d"] == 120
     assert act["dominant_exercise_type"] == "running"
     assert act["dominant_intensity"] == "high"
+
+
+def _build_nutrition_summary(
+    average_calories: float = 2000.0,
+    calorie_target: float = 2000.0,
+    average_protein: float = 150.0,
+    protein_target: float = 150.0,
+    average_carbs: float = 200.0,
+    carbs_target: float = 200.0,
+    average_fats: float = 70.0,
+    fats_target: float = 70.0,
+    logged_days: int = 7,
+) -> AnonymizedNutritionSummary:
+    """Builds a synthetic nutrition summary fixture for ADR-0006 5-pillar tests."""
+    return AnonymizedNutritionSummary(
+        average_calories=average_calories,
+        calorie_target=calorie_target,
+        average_protein=average_protein,
+        protein_target=protein_target,
+        average_carbs=average_carbs,
+        carbs_target=carbs_target,
+        average_fats=average_fats,
+        fats_target=fats_target,
+        logged_days=logged_days,
+    )
+
+
+def test_nutrition_score_is_none_when_absent_or_unlogged() -> None:
+    """Verifies missing or zero-logged-day nutrition returns None and falls back to the 4-pillar score."""
+    assert calculate_nutrition_component_score(None) is None
+    assert calculate_nutrition_component_score(_build_nutrition_summary(logged_days=0)) is None
+    assert calculate_nutrition_component_score(_build_nutrition_summary(calorie_target=0.0)) is None
+
+    no_nutrition_result = calculate_deterministic_wellness_and_milestones(_build_go_parity_user_metrics())
+    assert no_nutrition_result.nutrition_score is None
+    expected_four_pillar = round(
+        (no_nutrition_result.bmi_score * 0.3)
+        + (no_nutrition_result.activity_score * 0.3)
+        + (no_nutrition_result.progress_score * 0.2)
+        + (no_nutrition_result.habits_score * 0.2),
+        2,
+    )
+    assert no_nutrition_result.wellness_score == expected_four_pillar
+
+    unlogged_metrics = _build_go_parity_user_metrics()
+    unlogged_metrics.nutrition_summary = _build_nutrition_summary(logged_days=0)
+    unlogged_result = calculate_deterministic_wellness_and_milestones(unlogged_metrics)
+    assert unlogged_result.nutrition_score is None
+    assert unlogged_result.wellness_score == expected_four_pillar
+
+
+def test_exact_nutrition_targets_yield_hundred_and_five_pillar_formula() -> None:
+    """Verifies exact targets score 100.0 and composite uses ADR-0006 0.25/0.25/0.15/0.15/0.20 weights."""
+    assert calculate_nutrition_component_score(_build_nutrition_summary()) == 100.0
+
+    composite = calculate_composite_wellness_score(
+        bmi_score=100.0,
+        activity_score=80.0,
+        progress_score=60.0,
+        habits_score=40.0,
+        nutrition_score=100.0,
+    )
+    # (100*0.25) + (80*0.25) + (60*0.15) + (40*0.15) + (100*0.20) = 25 + 20 + 9 + 6 + 20 = 80.0
+    assert composite == 80.0
+
+    metrics = _build_go_parity_user_metrics()
+    metrics.nutrition_summary = _build_nutrition_summary()
+    result = calculate_deterministic_wellness_and_milestones(metrics)
+    expected_five_pillar = round(
+        (result.bmi_score * 0.25)
+        + (result.activity_score * 0.25)
+        + (result.progress_score * 0.15)
+        + (result.habits_score * 0.15)
+        + (result.nutrition_score * 0.20),
+        2,
+    )
+    assert result.nutrition_score == 100.0
+    assert result.wellness_score == expected_five_pillar
+    assert result.model_dump(by_alias=True)["nutritionScore"] == 100.0
+
+
+def test_nutrition_within_ten_percent_calorie_tolerance_scores_full_calorie_component() -> None:
+    """Verifies caloric intake within ±10% of target earns the full 100.0 calorie component."""
+    at_upper_bound = _build_nutrition_summary(average_calories=2200.0, calorie_target=2000.0)
+    at_lower_bound = _build_nutrition_summary(average_calories=1800.0, calorie_target=2000.0)
+    assert calculate_nutrition_component_score(at_upper_bound) == 100.0
+    assert calculate_nutrition_component_score(at_lower_bound) == 100.0
+
+
+def test_nutrition_extreme_surplus_or_deficit_clamps_to_zero() -> None:
+    """Verifies extreme calorie deviation and excessive macros clamp to 0.0 without negative or NaN values."""
+    extreme_surplus = _build_nutrition_summary(
+        average_calories=5000.0,
+        calorie_target=2000.0,
+        average_protein=500.0,
+        average_carbs=900.0,
+        average_fats=300.0,
+    )
+    extreme_deficit = _build_nutrition_summary(
+        average_calories=100.0,
+        calorie_target=2000.0,
+        average_protein=0.0,
+        average_carbs=0.0,
+        average_fats=0.0,
+    )
+    surplus_score = calculate_nutrition_component_score(extreme_surplus)
+    deficit_score = calculate_nutrition_component_score(extreme_deficit)
+    assert surplus_score == 0.0
+    assert deficit_score == 0.0
+    assert not math.isnan(surplus_score)
+    assert not math.isnan(deficit_score)
+
+
+def test_analyze_endpoint_accepts_nutrition_summary_and_returns_nutrition_score() -> None:
+    """Verifies POST /api/v1/analyze accepts nutrition_summary and returns camelCase wellness.nutritionScore."""
+    from fastapi.testclient import TestClient
+    from main import app
+
+    client = TestClient(app)
+    payload = {
+        "subject_id": "sha256-anon-subject-001",
+        "regenerate_insights": False,
+        "user_metrics": {
+            "current_state": {
+                "weight": 82.0,
+                "height": 178.0,
+                "age": 32,
+                "gender": "male",
+                "activity_level": "moderately_active",
+                "weekly_activity_days": 3,
+                "sleep_hours": 7.5,
+                "water_liters": 2.4,
+                "bmi": 25.88,
+                "bmi_classification": "Overweight",
+            },
+            "target_state": {
+                "weight": 76.0,
+                "activity_level": "active",
+                "primary_goal": "fat_loss",
+                "target_weekly_days": 4,
+                "baseline_weight": 88.0,
+            },
+            "preferences": ["walking"],
+            "restrictions": [],
+            "medical_conditions": "",
+            "fitness_assessment": {
+                "fitness_level": "intermediate",
+                "session_duration": "30_45_min",
+                "endurance_minutes": 30,
+                "pushups_count": 20,
+                "squats_count": 25,
+            },
+            "weight_history": [],
+            "activity_history": [],
+            "nutrition_summary": {
+                "average_calories": 2000.0,
+                "calorie_target": 2000.0,
+                "average_protein": 150.0,
+                "protein_target": 150.0,
+                "average_carbs": 200.0,
+                "carbs_target": 200.0,
+                "average_fats": 70.0,
+                "fats_target": 70.0,
+                "logged_days": 7,
+            },
+        },
+    }
+    http_response = client.post("/api/v1/analyze", json=payload)
+    assert http_response.status_code == 200
+    wellness = http_response.json()["wellness"]
+    assert wellness["nutritionScore"] == 100.0

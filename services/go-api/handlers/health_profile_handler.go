@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -16,6 +18,7 @@ import (
 	"nutrysync/go-api/auth"
 	"nutrysync/go-api/health"
 	"nutrysync/go-api/models"
+	"nutrysync/go-api/nutrition"
 	"nutrysync/go-api/repositories"
 )
 
@@ -119,10 +122,16 @@ type GDPRUserMetadataExportPayload struct {
 
 // GDPRHealthDataExportResponsePayload represents the full GDPR JSON export returned by GET /api/health/export.
 type GDPRHealthDataExportResponsePayload struct {
-	User            GDPRUserMetadataExportPayload `json:"user"`
-	HealthProfile   *HealthProfileResponsePayload `json:"healthProfile"`
-	WeightEntries   []models.WeightEntry          `json:"weightEntries"`
-	ActivityEntries []models.ActivityEntry        `json:"activityEntries"`
+	User                 GDPRUserMetadataExportPayload `json:"user"`
+	HealthProfile        *HealthProfileResponsePayload `json:"healthProfile"`
+	WeightEntries        []models.WeightEntry          `json:"weightEntries"`
+	ActivityEntries      []models.ActivityEntry        `json:"activityEntries"`
+	WellnessHistory      []models.WellnessSnapshot     `json:"wellnessHistory"`
+	InsightHistory       []models.AIInsightRecord      `json:"insightHistory"`
+	NutritionPreferences *models.NutritionPreference   `json:"nutritionPreferences"`
+	MealPlans            []models.MealPlan             `json:"mealPlans"`
+	ShoppingLists        []models.ShoppingList         `json:"shoppingLists"`
+	NutritionLogs        []models.NutritionLog         `json:"nutritionLogs"`
 }
 
 // HealthDashboardResponsePayload represents the aggregated analytics and AI insights payload returned by GET /api/health/dashboard.
@@ -149,12 +158,15 @@ type RegenerateAIInsightsResponsePayload struct {
 // HealthProfileHandler handles HTTP requests for user health profiles, weight logs, activity logs,
 // GDPR exports, wellness score snapshots, and versioned AI insights orchestration.
 type HealthProfileHandler struct {
-	healthProfileRepository repositories.HealthProfileRepository
-	sessionRepository       repositories.UserSessionRepository
-	pyAIClient              health.PyAIAnalyticsClient
-	jwtSecret               string
-	weightTimestampMutex    sync.Mutex
-	lastWeightTimestampUTC  time.Time
+	healthProfileRepository       repositories.HealthProfileRepository
+	sessionRepository             repositories.UserSessionRepository
+	pyAIClient                    health.PyAIAnalyticsClient
+	jwtSecret                     string
+	nutritionLogRepository        repositories.NutritionLogRepository
+	nutritionPreferenceRepository repositories.NutritionPreferenceRepository
+	mealPlanRepository            repositories.MealPlanRepository
+	weightTimestampMutex          sync.Mutex
+	lastWeightTimestampUTC        time.Time
 }
 
 // NewHealthProfileHandler constructs a HealthProfileHandler after validating its dependencies.
@@ -193,6 +205,19 @@ func NewHealthProfileHandler(
 	}, nil
 }
 
+// SetNutritionAnalyticsDependencies configures optional Part 2 nutrition repositories used to feed
+// rolling 7-day nutrition summaries into the 5-pillar Wellness Score and to include nutrition data
+// in GDPR exports. Existing Part 1 constructors and tests remain unaffected when not called.
+func (handler *HealthProfileHandler) SetNutritionAnalyticsDependencies(
+	nutritionLogRepository repositories.NutritionLogRepository,
+	nutritionPreferenceRepository repositories.NutritionPreferenceRepository,
+	mealPlanRepository repositories.MealPlanRepository,
+) {
+	handler.nutritionLogRepository = nutritionLogRepository
+	handler.nutritionPreferenceRepository = nutritionPreferenceRepository
+	handler.mealPlanRepository = mealPlanRepository
+}
+
 // authenticateSessionFromRequest validates the access_token cookie and returns the active models.Session.
 func (handler *HealthProfileHandler) authenticateSessionFromRequest(request *http.Request) (*models.Session, error) {
 	accessCookie, cookieError := request.Cookie(auth.AccessTokenCookieName)
@@ -210,9 +235,11 @@ func (handler *HealthProfileHandler) authenticateSessionFromRequest(request *htt
 	if lookupError != nil ||
 		sessionRecord == nil ||
 		sessionRecord.UserID != claims.Subject ||
-		sessionRecord.Revoked ||
-		!currentTimeUTC.Before(sessionRecord.ExpiresAt) {
+		!isSessionActiveAt(sessionRecord, currentTimeUTC) {
 		return nil, errors.New("expired or revoked session")
+	}
+	if touchError := handler.sessionRepository.TouchSessionActivity(request.Context(), sessionRecord.ID, currentTimeUTC); touchError != nil {
+		return nil, errors.New("failed to update session activity")
 	}
 
 	return sessionRecord, nil
@@ -235,6 +262,42 @@ func (handler *HealthProfileHandler) nextUniqueWeightTimestampUTC(requested *tim
 
 	handler.lastWeightTimestampUTC = candidate
 	return candidate
+}
+
+// syncHealthProfileCurrentWeightToLatestEntry updates the user's HealthProfile.CurrentWeightKg
+// to match the most recent remaining WeightEntry, leaving it unchanged when no entries remain.
+func (handler *HealthProfileHandler) syncHealthProfileCurrentWeightToLatestEntry(ctx context.Context, userID string) error {
+	weightEntries, listError := handler.healthProfileRepository.ListWeightEntriesByUserID(ctx, userID)
+	if listError != nil {
+		return listError
+	}
+	if len(weightEntries) == 0 {
+		return nil
+	}
+
+	latestEntry := weightEntries[0]
+	for _, candidateEntry := range weightEntries[1:] {
+		if candidateEntry.RecordedAt.After(latestEntry.RecordedAt) {
+			latestEntry = candidateEntry
+		}
+	}
+
+	profileRecord, profileError := handler.healthProfileRepository.FindHealthProfileByUserID(ctx, userID)
+	if profileError != nil {
+		return profileError
+	}
+	if profileRecord == nil {
+		return nil
+	}
+	profileRecord.CurrentWeightKg = latestEntry.WeightKg
+
+	currentWeightUpdater, supportsWeightUpdate := handler.healthProfileRepository.(interface {
+		UpdateHealthProfileCurrentWeightForUser(ctx context.Context, userID string, currentWeightKg float64) error
+	})
+	if supportsWeightUpdate {
+		return currentWeightUpdater.UpdateHealthProfileCurrentWeightForUser(ctx, userID, latestEntry.WeightKg)
+	}
+	return nil
 }
 
 // marshalStringSliceJSON encodes a string slice as a JSON array string (defaulting nil slices to "[]").
@@ -286,6 +349,7 @@ func (handler *HealthProfileHandler) buildWellnessSnapshotFromCalculation(
 		ActivityScore:     result.ActivityScore,
 		ProgressScore:     result.ProgressScore,
 		HabitsScore:       result.HabitsScore,
+		NutritionScore:    result.NutritionScore,
 		MilestonesJSON:    string(encodedMilestones),
 		RecordedAt:        handler.nextUniqueWeightTimestampUTC(nil),
 	}
@@ -328,6 +392,127 @@ func buildAIInsightRecordFromPyAI(
 	}
 }
 
+func enrichHealthSummariesWithMeasuredProgress(
+	insights *health.PyAIInsightsPayload,
+	profile *models.HealthProfile,
+	wellnessResult *health.WellnessCalculationResult,
+	activities []models.ActivityEntry,
+	priorSnapshots []models.WellnessSnapshot,
+	now time.Time,
+) {
+	if insights == nil || profile == nil || wellnessResult == nil {
+		return
+	}
+	countActivity := func(since time.Time) (int, int) {
+		sessions := 0
+		minutes := 0
+		for _, activity := range activities {
+			if !activity.RecordedAt.Before(since) && !activity.RecordedAt.After(now) {
+				sessions++
+				minutes += max(0, activity.DurationMinutes)
+			}
+		}
+		return sessions, minutes
+	}
+	weeklySessions, weeklyMinutes := countActivity(now.AddDate(0, 0, -7))
+	monthlySessions, monthlyMinutes := countActivity(now.AddDate(0, 0, -30))
+
+	previousScore := wellnessResult.WellnessScore
+	latestPriorTime := time.Time{}
+	for _, snapshot := range priorSnapshots {
+		if snapshot.RecordedAt.After(latestPriorTime) && !snapshot.RecordedAt.After(now) {
+			latestPriorTime = snapshot.RecordedAt
+			previousScore = snapshot.WellnessScore
+		}
+	}
+	wellnessDelta := wellnessResult.WellnessScore - previousScore
+
+	totalGoalDistance := math.Abs(profile.TargetWeightKg - profile.BaselineWeightKg)
+	goalProgress := 100.0
+	if totalGoalDistance >= 0.1 {
+		direction := 1.0
+		if profile.TargetWeightKg < profile.BaselineWeightKg {
+			direction = -1.0
+		}
+		goalProgress = ((profile.CurrentWeightKg - profile.BaselineWeightKg) * direction / totalGoalDistance) * 100
+		goalProgress = math.Max(0, math.Min(100, goalProgress))
+	}
+	goalLabel := strings.ReplaceAll(strings.TrimSpace(profile.PrimaryGoal), "_", " ")
+	if goalLabel == "" {
+		goalLabel = "wellness goal"
+	}
+
+	scoreChangeText := formatWellnessScoreChangeText(wellnessDelta)
+	weeklySummary := fmt.Sprintf(
+		"Over the past 7 days, you completed %d %s (%d min). Your wellness score is %.1f (%s) with %.0f%% progress toward your %s goal.",
+		weeklySessions,
+		formatWorkoutCountNoun(weeklySessions),
+		weeklyMinutes,
+		wellnessResult.WellnessScore,
+		scoreChangeText,
+		goalProgress,
+		goalLabel,
+	)
+	monthlySummary := fmt.Sprintf(
+		"Over the past 30 days, you completed %d %s (%d min). Your wellness score is %.1f (%s) with %.0f%% progress toward your %s goal.",
+		monthlySessions,
+		formatWorkoutCountNoun(monthlySessions),
+		monthlyMinutes,
+		wellnessResult.WellnessScore,
+		scoreChangeText,
+		goalProgress,
+		goalLabel,
+	)
+	insights.WeeklySummary = appendNonRedundantAINote(weeklySummary, insights.WeeklySummary, weeklySessions)
+	insights.MonthlySummary = appendNonRedundantAINote(monthlySummary, insights.MonthlySummary, monthlySessions)
+}
+
+// formatWorkoutCountNoun returns the singular or plural workout noun for a session count.
+func formatWorkoutCountNoun(sessionCount int) string {
+	if sessionCount == 1 {
+		return "workout"
+	}
+	return "workouts"
+}
+
+// formatWellnessScoreChangeText describes the wellness score delta in friendly prose.
+func formatWellnessScoreChangeText(wellnessDelta float64) string {
+	if math.Abs(wellnessDelta) < 0.05 {
+		return "steady"
+	}
+	if wellnessDelta > 0 {
+		return fmt.Sprintf("up %.1f pts", wellnessDelta)
+	}
+	return fmt.Sprintf("down %.1f pts", math.Abs(wellnessDelta))
+}
+
+// appendNonRedundantAINote appends an AI note unless it repeats the measured activity count.
+func appendNonRedundantAINote(baseSummary string, aiNote string, sessionCount int) string {
+	trimmedNote := strings.TrimSpace(aiNote)
+	if trimmedNote == "" {
+		return baseSummary
+	}
+	if isRedundantActivityNote(trimmedNote, sessionCount) {
+		return baseSummary
+	}
+	return baseSummary + " " + trimmedNote
+}
+
+// isRedundantActivityNote reports whether a note merely restates the measured session count.
+func isRedundantActivityNote(aiNote string, sessionCount int) bool {
+	for _, prefix := range []string{"Logged ", "Completed "} {
+		if !strings.HasPrefix(aiNote, prefix) {
+			continue
+		}
+		remainder := strings.TrimSpace(strings.TrimPrefix(aiNote, prefix))
+		fields := strings.Fields(remainder)
+		if len(fields) > 0 && strings.Trim(fields[0], ".,;:!?") == fmt.Sprintf("%d", sessionCount) {
+			return true
+		}
+	}
+	return false
+}
+
 // recalculateWellnessAndPersistOptionalAIInsights recalculates the user's Wellness Score snapshot
 // (always persisting a new models.WellnessSnapshot on metric changes, falling back to deterministic calculation
 // if py-ai is unavailable or AI processing is disabled) and saves a new versioned models.AIInsightRecord
@@ -345,7 +530,26 @@ func (handler *HealthProfileHandler) recalculateWellnessAndPersistOptionalAIInsi
 
 	weights, _ := handler.healthProfileRepository.ListWeightEntriesByUserID(ctx, userID)
 	activities, _ := handler.healthProfileRepository.ListActivityEntriesByUserID(ctx, userID)
+	priorWellnessSnapshots, _ := handler.healthProfileRepository.ListWellnessSnapshotsByUserID(ctx, userID)
 	latestInsight, _ := handler.healthProfileRepository.FindLatestAIInsightRecordByUserID(ctx, userID)
+
+	var rollingNutritionSummary *health.AnonymizedNutritionSummary
+	if handler.nutritionLogRepository != nil {
+		rollingEndDate := time.Now().UTC().Format("2006-01-02")
+		rollingStartDate := time.Now().UTC().AddDate(0, 0, -6).Format("2006-01-02")
+		computedSummary, summaryError := computeRollingAnonymizedNutritionSummary(
+			ctx,
+			userID,
+			handler.nutritionLogRepository,
+			handler.nutritionPreferenceRepository,
+			profileRecord,
+			rollingStartDate,
+			rollingEndDate,
+		)
+		if summaryError == nil && computedSummary != nil && computedSummary.LoggedDays > 0 {
+			rollingNutritionSummary = computedSummary
+		}
+	}
 
 	shouldRequestInsights := profileRecord.AllowAIProcessing && (forceRegenerateInsights ||
 		profileWasUpdated ||
@@ -362,6 +566,7 @@ func (handler *HealthProfileHandler) recalculateWellnessAndPersistOptionalAIInsi
 			weights,
 			activities,
 			shouldRequestInsights,
+			rollingNutritionSummary,
 		)
 		if payloadErr == nil {
 			pyAIResponse, callErr := handler.pyAIClient.AnalyzeUserHealthAndGenerateInsights(ctx, anonPayload)
@@ -374,10 +579,28 @@ func (handler *HealthProfileHandler) recalculateWellnessAndPersistOptionalAIInsi
 	}
 
 	if wellnessResult == nil {
-		deterministicResult, calcErr := health.CalculateDeterministicWellnessAndMilestones(profileRecord, weights, activities)
+		deterministicResult, calcErr := health.CalculateDeterministicWellnessAndMilestones(
+			profileRecord,
+			weights,
+			activities,
+			rollingNutritionSummary,
+		)
 		if calcErr == nil {
 			wellnessResult = deterministicResult
 		}
+	}
+	if wellnessResult != nil && wellnessResult.NutritionScore == nil && rollingNutritionSummary != nil {
+		wellnessResult.NutritionScore = health.CalculateNutritionComponentScore(rollingNutritionSummary)
+	}
+	if pyAIInsights != nil && wellnessResult != nil {
+		enrichHealthSummariesWithMeasuredProgress(
+			pyAIInsights,
+			profileRecord,
+			wellnessResult,
+			activities,
+			priorWellnessSnapshots,
+			time.Now().UTC(),
+		)
 	}
 
 	var savedSnapshot *models.WellnessSnapshot
@@ -401,6 +624,54 @@ func (handler *HealthProfileHandler) recalculateWellnessAndPersistOptionalAIInsi
 	}
 
 	return savedSnapshot, savedInsight, aiServiceAvailable
+}
+
+// RecalculateWellnessSnapshotForUser computes the latest rolling 7-day nutrition summary and
+// deterministic 5-pillar Wellness Score for the user, persisting a new models.WellnessSnapshot
+// without calling the AI service or regenerating LLM insights.
+func (handler *HealthProfileHandler) RecalculateWellnessSnapshotForUser(ctx context.Context, userID string) {
+	profileRecord, profileErr := handler.healthProfileRepository.FindHealthProfileByUserID(ctx, userID)
+	if profileErr != nil || profileRecord == nil {
+		return
+	}
+
+	weights, _ := handler.healthProfileRepository.ListWeightEntriesByUserID(ctx, userID)
+	activities, _ := handler.healthProfileRepository.ListActivityEntriesByUserID(ctx, userID)
+
+	var rollingNutritionSummary *health.AnonymizedNutritionSummary
+	if handler.nutritionLogRepository != nil {
+		nowUTC := time.Now().UTC()
+		rollingStartDate := nowUTC.AddDate(0, 0, -6).Format("2006-01-02")
+		rollingEndDate := nowUTC.Format("2006-01-02")
+		computedSummary, summaryError := computeRollingAnonymizedNutritionSummary(
+			ctx,
+			userID,
+			handler.nutritionLogRepository,
+			handler.nutritionPreferenceRepository,
+			profileRecord,
+			rollingStartDate,
+			rollingEndDate,
+		)
+		if summaryError == nil && computedSummary != nil && computedSummary.LoggedDays > 0 {
+			rollingNutritionSummary = computedSummary
+		}
+	}
+
+	deterministicResult, calculationError := health.CalculateDeterministicWellnessAndMilestones(
+		profileRecord,
+		weights,
+		activities,
+		rollingNutritionSummary,
+	)
+	if calculationError != nil || deterministicResult == nil {
+		return
+	}
+	if deterministicResult.NutritionScore == nil && rollingNutritionSummary != nil {
+		deterministicResult.NutritionScore = health.CalculateNutritionComponentScore(rollingNutritionSummary)
+	}
+
+	snapshot := handler.buildWellnessSnapshotFromCalculation(userID, deterministicResult)
+	_ = handler.healthProfileRepository.CreateWellnessSnapshot(ctx, snapshot)
 }
 
 // buildHealthProfileResponsePayload converts a models.HealthProfile into a HealthProfileResponsePayload with BMI and decoded arrays.
@@ -445,6 +716,34 @@ func buildHealthProfileResponsePayload(profile *models.HealthProfile) HealthProf
 		CreatedAt:            profile.CreatedAt,
 		UpdatedAt:            profile.UpdatedAt,
 	}
+}
+
+// syncSavedHealthProfileDietaryPreferencesIntoNutritionPreference merges updated Part 1 dietary preferences
+// and restrictions into an existing saved Part 2 NutritionPreference while preserving Part 2-only slugs,
+// custom tags, and all calorie/macronutrient/meal settings.
+func (handler *HealthProfileHandler) syncSavedHealthProfileDietaryPreferencesIntoNutritionPreference(
+	ctx context.Context,
+	userID string,
+	profileRecord *models.HealthProfile,
+) {
+	if handler.nutritionPreferenceRepository == nil || profileRecord == nil {
+		return
+	}
+
+	existingPreference, lookupError := handler.nutritionPreferenceRepository.FindNutritionPreferenceByUserID(ctx, userID)
+	if lookupError != nil || existingPreference == nil {
+		return
+	}
+
+	mergedDiets, mergedAllergies := nutrition.MergeHealthProfileIntoNutritionPreferences(
+		profileRecord.DietaryPreferencesJSON,
+		profileRecord.DietaryRestrictionsJSON,
+		unmarshalStringSliceJSON(existingPreference.DietaryPreferencesJSON),
+		unmarshalStringSliceJSON(existingPreference.AllergiesJSON),
+	)
+	existingPreference.DietaryPreferencesJSON = marshalStringSliceJSON(mergedDiets)
+	existingPreference.AllergiesJSON = marshalStringSliceJSON(mergedAllergies)
+	_, _ = handler.nutritionPreferenceRepository.UpsertNutritionPreferenceForUser(ctx, existingPreference)
 }
 
 // HandleGetHealthProfile handles GET /api/health/profile:
@@ -645,6 +944,12 @@ func (handler *HealthProfileHandler) HandleSaveHealthProfile(responseWriter http
 		return
 	}
 
+	handler.syncSavedHealthProfileDietaryPreferencesIntoNutritionPreference(
+		request.Context(),
+		sessionRecord.UserID,
+		profileRecord,
+	)
+
 	_, _, _ = handler.recalculateWellnessAndPersistOptionalAIInsights(request.Context(), sessionRecord.UserID, true, false)
 
 	WriteJSONResponse(responseWriter, http.StatusOK, buildHealthProfileResponsePayload(profileRecord))
@@ -738,6 +1043,161 @@ func (handler *HealthProfileHandler) HandleListWeightEntries(responseWriter http
 	}
 
 	WriteJSONResponse(responseWriter, http.StatusOK, entries)
+}
+
+// HandleUpdateWeightEntry handles PUT /api/health/weight/{id}:
+// validates and normalizes the submitted weight, updates the authenticated user's WeightEntry,
+// syncs HealthProfile.CurrentWeightKg to the latest remaining entry, and recalculates WellnessSnapshot.
+func (handler *HealthProfileHandler) HandleUpdateWeightEntry(responseWriter http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodPut {
+		WriteJSONResponse(responseWriter, http.StatusMethodNotAllowed, MessageOnlyResponsePayload{
+			Message: "only PUT method is supported",
+		})
+		return
+	}
+
+	sessionRecord, authError := handler.authenticateSessionFromRequest(request)
+	if authError != nil {
+		WriteJSONResponse(responseWriter, http.StatusUnauthorized, MessageOnlyResponsePayload{
+			Message: "unauthorized",
+		})
+		return
+	}
+
+	entryID := strings.TrimSpace(request.PathValue("id"))
+	if entryID == "" {
+		WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+			Message: "weight entry ID is required",
+		})
+		return
+	}
+
+	var payload LogWeightEntryRequestPayload
+	if decodeError := json.NewDecoder(request.Body).Decode(&payload); decodeError != nil {
+		WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+			Message: "invalid JSON request body",
+		})
+		return
+	}
+
+	unit := strings.ToLower(strings.TrimSpace(payload.Unit))
+	if unit == "" {
+		unit = "kg"
+	}
+
+	normalizedWeightKg, normalizeError := health.NormalizeWeightToKilograms(payload.Weight, unit)
+	if normalizeError != nil {
+		WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+			Message: normalizeError.Error(),
+		})
+		return
+	}
+
+	recordedAtUTC := time.Now().UTC()
+	if payload.RecordedAt != nil {
+		if payload.RecordedAt.IsZero() {
+			WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+				Message: "recordedAt timestamp must not be zero",
+			})
+			return
+		}
+		recordedAtUTC = payload.RecordedAt.UTC()
+	}
+
+	updatedEntry, updateError := handler.healthProfileRepository.UpdateWeightEntryForUser(
+		request.Context(),
+		sessionRecord.UserID,
+		entryID,
+		&models.WeightEntry{
+			UserID:     sessionRecord.UserID,
+			WeightKg:   normalizedWeightKg,
+			RawValue:   payload.Weight,
+			RawUnit:    unit,
+			RecordedAt: recordedAtUTC,
+		},
+	)
+	if updateError != nil {
+		WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+			Message: "failed to update weight entry",
+		})
+		return
+	}
+	if updatedEntry == nil {
+		WriteJSONResponse(responseWriter, http.StatusNotFound, MessageOnlyResponsePayload{
+			Message: "weight entry not found",
+		})
+		return
+	}
+
+	if syncError := handler.syncHealthProfileCurrentWeightToLatestEntry(request.Context(), sessionRecord.UserID); syncError != nil {
+		WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+			Message: "failed to sync health profile weight",
+		})
+		return
+	}
+
+	_, _, _ = handler.recalculateWellnessAndPersistOptionalAIInsights(request.Context(), sessionRecord.UserID, false, false)
+
+	WriteJSONResponse(responseWriter, http.StatusOK, updatedEntry)
+}
+
+// HandleDeleteWeightEntry handles DELETE /api/health/weight/{id}:
+// deletes the authenticated user's WeightEntry (404 when missing or owned by another user),
+// syncs HealthProfile.CurrentWeightKg to the latest remaining entry if any exist, and recalculates WellnessSnapshot.
+func (handler *HealthProfileHandler) HandleDeleteWeightEntry(responseWriter http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodDelete {
+		WriteJSONResponse(responseWriter, http.StatusMethodNotAllowed, MessageOnlyResponsePayload{
+			Message: "only DELETE method is supported",
+		})
+		return
+	}
+
+	sessionRecord, authError := handler.authenticateSessionFromRequest(request)
+	if authError != nil {
+		WriteJSONResponse(responseWriter, http.StatusUnauthorized, MessageOnlyResponsePayload{
+			Message: "unauthorized",
+		})
+		return
+	}
+
+	entryID := strings.TrimSpace(request.PathValue("id"))
+	if entryID == "" {
+		WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+			Message: "weight entry ID is required",
+		})
+		return
+	}
+
+	deleted, deleteError := handler.healthProfileRepository.DeleteWeightEntryForUser(
+		request.Context(),
+		sessionRecord.UserID,
+		entryID,
+	)
+	if deleteError != nil {
+		WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+			Message: "failed to delete weight entry",
+		})
+		return
+	}
+	if !deleted {
+		WriteJSONResponse(responseWriter, http.StatusNotFound, MessageOnlyResponsePayload{
+			Message: "weight entry not found",
+		})
+		return
+	}
+
+	if syncError := handler.syncHealthProfileCurrentWeightToLatestEntry(request.Context(), sessionRecord.UserID); syncError != nil {
+		WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+			Message: "failed to sync health profile weight",
+		})
+		return
+	}
+
+	_, _, _ = handler.recalculateWellnessAndPersistOptionalAIInsights(request.Context(), sessionRecord.UserID, false, false)
+
+	WriteJSONResponse(responseWriter, http.StatusOK, MessageOnlyResponsePayload{
+		Message: "weight entry deleted",
+	})
 }
 
 // HandleLogActivityEntry handles POST /api/health/activity:
@@ -853,6 +1313,159 @@ func (handler *HealthProfileHandler) HandleListActivityEntries(responseWriter ht
 	WriteJSONResponse(responseWriter, http.StatusOK, entries)
 }
 
+// HandleUpdateActivityEntry handles PUT /api/health/activity/{id}:
+// validates exerciseType, durationMinutes (1..1440), intensity, and recordedAt (409 on duplicate timestamp),
+// updates the authenticated user's ActivityEntry, and recalculates WellnessSnapshot.
+func (handler *HealthProfileHandler) HandleUpdateActivityEntry(responseWriter http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodPut {
+		WriteJSONResponse(responseWriter, http.StatusMethodNotAllowed, MessageOnlyResponsePayload{
+			Message: "only PUT method is supported",
+		})
+		return
+	}
+
+	sessionRecord, authError := handler.authenticateSessionFromRequest(request)
+	if authError != nil {
+		WriteJSONResponse(responseWriter, http.StatusUnauthorized, MessageOnlyResponsePayload{
+			Message: "unauthorized",
+		})
+		return
+	}
+
+	entryID := strings.TrimSpace(request.PathValue("id"))
+	if entryID == "" {
+		WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+			Message: "activity entry ID is required",
+		})
+		return
+	}
+
+	var payload LogActivityEntryRequestPayload
+	if decodeError := json.NewDecoder(request.Body).Decode(&payload); decodeError != nil {
+		WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+			Message: "invalid JSON request body",
+		})
+		return
+	}
+
+	if strings.TrimSpace(payload.ExerciseType) == "" {
+		WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+			Message: "exerciseType is required",
+		})
+		return
+	}
+
+	if payload.DurationMinutes <= 0 || payload.DurationMinutes > 1440 {
+		WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+			Message: "durationMinutes must be between 1 and 1440",
+		})
+		return
+	}
+
+	if strings.TrimSpace(payload.Intensity) == "" {
+		WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+			Message: "intensity is required",
+		})
+		return
+	}
+
+	if payload.RecordedAt.IsZero() {
+		WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+			Message: "recordedAt timestamp is required",
+		})
+		return
+	}
+
+	updatedEntry, updateError := handler.healthProfileRepository.UpdateActivityEntryForUser(
+		request.Context(),
+		sessionRecord.UserID,
+		entryID,
+		&models.ActivityEntry{
+			UserID:          sessionRecord.UserID,
+			ExerciseType:    strings.TrimSpace(payload.ExerciseType),
+			DurationMinutes: payload.DurationMinutes,
+			Intensity:       strings.TrimSpace(payload.Intensity),
+			Notes:           strings.TrimSpace(payload.Notes),
+			RecordedAt:      payload.RecordedAt.UTC(),
+		},
+	)
+	if updateError != nil {
+		if errors.Is(updateError, repositories.ErrDuplicateActivityTimestamp) {
+			WriteJSONResponse(responseWriter, http.StatusConflict, MessageOnlyResponsePayload{
+				Message: "Duplicate activity entry for the same timestamp is not allowed",
+			})
+			return
+		}
+
+		WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+			Message: "failed to update activity entry",
+		})
+		return
+	}
+	if updatedEntry == nil {
+		WriteJSONResponse(responseWriter, http.StatusNotFound, MessageOnlyResponsePayload{
+			Message: "activity entry not found",
+		})
+		return
+	}
+
+	_, _, _ = handler.recalculateWellnessAndPersistOptionalAIInsights(request.Context(), sessionRecord.UserID, false, false)
+
+	WriteJSONResponse(responseWriter, http.StatusOK, updatedEntry)
+}
+
+// HandleDeleteActivityEntry handles DELETE /api/health/activity/{id}:
+// deletes the authenticated user's ActivityEntry (404 when missing or owned by another user)
+// and recalculates WellnessSnapshot.
+func (handler *HealthProfileHandler) HandleDeleteActivityEntry(responseWriter http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodDelete {
+		WriteJSONResponse(responseWriter, http.StatusMethodNotAllowed, MessageOnlyResponsePayload{
+			Message: "only DELETE method is supported",
+		})
+		return
+	}
+
+	sessionRecord, authError := handler.authenticateSessionFromRequest(request)
+	if authError != nil {
+		WriteJSONResponse(responseWriter, http.StatusUnauthorized, MessageOnlyResponsePayload{
+			Message: "unauthorized",
+		})
+		return
+	}
+
+	entryID := strings.TrimSpace(request.PathValue("id"))
+	if entryID == "" {
+		WriteJSONResponse(responseWriter, http.StatusBadRequest, MessageOnlyResponsePayload{
+			Message: "activity entry ID is required",
+		})
+		return
+	}
+
+	deleted, deleteError := handler.healthProfileRepository.DeleteActivityEntryForUser(
+		request.Context(),
+		sessionRecord.UserID,
+		entryID,
+	)
+	if deleteError != nil {
+		WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+			Message: "failed to delete activity entry",
+		})
+		return
+	}
+	if !deleted {
+		WriteJSONResponse(responseWriter, http.StatusNotFound, MessageOnlyResponsePayload{
+			Message: "activity entry not found",
+		})
+		return
+	}
+
+	_, _, _ = handler.recalculateWellnessAndPersistOptionalAIInsights(request.Context(), sessionRecord.UserID, false, false)
+
+	WriteJSONResponse(responseWriter, http.StatusOK, MessageOnlyResponsePayload{
+		Message: "activity entry deleted",
+	})
+}
+
 // HandleExportUserHealthData handles GET /api/health/export:
 // returns a comprehensive GDPR JSON export of the authenticated user's metadata, HealthProfile,
 // historical WeightEntries with timestamps, and historical ActivityEntries with timestamps.
@@ -896,6 +1509,76 @@ func (handler *HealthProfileHandler) HandleExportUserHealthData(responseWriter h
 		return
 	}
 
+	wellnessHistory, wellnessErr := handler.healthProfileRepository.ListWellnessSnapshotsByUserID(request.Context(), sessionRecord.UserID)
+	if wellnessErr != nil {
+		WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+			Message: "failed to export wellness history",
+		})
+		return
+	}
+
+	insightHistory, insightErr := handler.healthProfileRepository.ListAIInsightRecordsByUserID(request.Context(), sessionRecord.UserID)
+	if insightErr != nil {
+		WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+			Message: "failed to export AI insight history",
+		})
+		return
+	}
+
+	var nutritionPreferences *models.NutritionPreference
+	if handler.nutritionPreferenceRepository != nil {
+		loadedPreference, preferenceErr := handler.nutritionPreferenceRepository.FindNutritionPreferenceByUserID(request.Context(), sessionRecord.UserID)
+		if preferenceErr != nil {
+			WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+				Message: "failed to export nutrition preferences",
+			})
+			return
+		}
+		nutritionPreferences = loadedPreference
+	}
+
+	mealPlans := []models.MealPlan{}
+	if handler.mealPlanRepository != nil {
+		loadedMealPlans, mealPlanErr := handler.mealPlanRepository.ListMealPlansByUserID(request.Context(), sessionRecord.UserID)
+		if mealPlanErr != nil {
+			WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+				Message: "failed to export meal plans",
+			})
+			return
+		}
+		if loadedMealPlans != nil {
+			mealPlans = loadedMealPlans
+		}
+	}
+
+	shoppingLists := []models.ShoppingList{}
+	if shoppingListRepository, ok := handler.mealPlanRepository.(repositories.ShoppingListRepository); ok && shoppingListRepository != nil {
+		loadedShoppingLists, shoppingListErr := shoppingListRepository.ListShoppingListsByUserID(request.Context(), sessionRecord.UserID)
+		if shoppingListErr != nil {
+			WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+				Message: "failed to export shopping lists",
+			})
+			return
+		}
+		if loadedShoppingLists != nil {
+			shoppingLists = loadedShoppingLists
+		}
+	}
+
+	nutritionLogs := []models.NutritionLog{}
+	if handler.nutritionLogRepository != nil {
+		loadedNutritionLogs, nutritionLogErr := handler.nutritionLogRepository.ListAllNutritionLogsByUserID(request.Context(), sessionRecord.UserID)
+		if nutritionLogErr != nil {
+			WriteJSONResponse(responseWriter, http.StatusInternalServerError, MessageOnlyResponsePayload{
+				Message: "failed to export nutrition logs",
+			})
+			return
+		}
+		if loadedNutritionLogs != nil {
+			nutritionLogs = loadedNutritionLogs
+		}
+	}
+
 	var profilePayload *HealthProfileResponsePayload
 	if profileRecord != nil {
 		built := buildHealthProfileResponsePayload(profileRecord)
@@ -910,6 +1593,14 @@ func (handler *HealthProfileHandler) HandleExportUserHealthData(responseWriter h
 		activityEntries = []models.ActivityEntry{}
 	}
 
+	if wellnessHistory == nil {
+		wellnessHistory = []models.WellnessSnapshot{}
+	}
+
+	if insightHistory == nil {
+		insightHistory = []models.AIInsightRecord{}
+	}
+
 	exportResponse := GDPRHealthDataExportResponsePayload{
 		User: GDPRUserMetadataExportPayload{
 			ID:         sessionRecord.UserID,
@@ -917,9 +1608,15 @@ func (handler *HealthProfileHandler) HandleExportUserHealthData(responseWriter h
 			Consented:  sessionRecord.User.Consented,
 			ExportedAt: time.Now().UTC(),
 		},
-		HealthProfile:   profilePayload,
-		WeightEntries:   weightEntries,
-		ActivityEntries: activityEntries,
+		HealthProfile:        profilePayload,
+		WeightEntries:        weightEntries,
+		ActivityEntries:      activityEntries,
+		WellnessHistory:      wellnessHistory,
+		InsightHistory:       insightHistory,
+		NutritionPreferences: nutritionPreferences,
+		MealPlans:            mealPlans,
+		ShoppingLists:        shoppingLists,
+		NutritionLogs:        nutritionLogs,
 	}
 
 	WriteJSONResponse(responseWriter, http.StatusOK, exportResponse)

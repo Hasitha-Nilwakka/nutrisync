@@ -127,6 +127,7 @@ export interface WellnessSnapshotPayload {
   activityScore: number
   progressScore: number
   habitsScore: number
+  nutritionScore?: number | null
   milestonesJson: string
   recordedAt: string
   createdAt: string
@@ -204,6 +205,8 @@ export interface GDPRHealthDataExportPayload {
   healthProfile: HealthProfilePayload | null
   weightEntries: WeightEntryPayload[]
   activityEntries: ActivityEntryPayload[]
+  wellnessHistory: WellnessSnapshotPayload[]
+  insightHistory: AIInsightRecordPayload[]
 }
 
 // Safely parses WellnessSnapshot.milestonesJson into typed MilestoneItem records.

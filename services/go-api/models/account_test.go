@@ -25,7 +25,7 @@ func TestAccountGormStructTagsMatchOAuthRequirements(testingInstance *testing.T)
 		"UserID":         {"column:user_id", "not null", "index"},
 		"Provider":       {"column:provider", "size:50", "not null", "uniqueIndex:idx_provider_user"},
 		"ProviderUserID": {"column:provider_user_id", "size:255", "not null", "uniqueIndex:idx_provider_user"},
-		"ProviderEmail":  {"column:provider_email", "size:255", "not null"},
+		"ProviderEmail":  {"column:provider_email", "type:text", "not null"},
 	}
 
 	for fieldName, expectedSubstrings := range expectedGormTagsByField {

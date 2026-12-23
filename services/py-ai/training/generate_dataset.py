@@ -9,12 +9,13 @@ and LLaMA-3 `<|begin_of_text|>` prompt-completion formats.
 """
 
 import argparse
-from datetime import datetime, timedelta, timezone
 import itertools
 import json
-from pathlib import Path
 import random
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal
 
 from analytics.wellness_engine import (
     calculate_deterministic_wellness_and_milestones,
@@ -41,7 +42,7 @@ from schemas.analysis_schemas import (
     WellnessCalculationResult,
 )
 
-PRIMARY_GOALS: Tuple[str, ...] = (
+PRIMARY_GOALS: tuple[str, ...] = (
     "fat_loss",
     "muscle_gain",
     "maintenance",
@@ -49,26 +50,26 @@ PRIMARY_GOALS: Tuple[str, ...] = (
     "general_wellness",
 )
 
-BMI_SCENARIOS: Tuple[Dict[str, Any], ...] = (
+BMI_SCENARIOS: tuple[dict[str, Any], ...] = (
     {"label": "underweight", "height_cm": 175.0, "weight_kg": 53.5, "target_weight_kg": 61.0},
     {"label": "normal weight", "height_cm": 175.0, "weight_kg": 68.5, "target_weight_kg": 67.0},
     {"label": "overweight", "height_cm": 175.0, "weight_kg": 84.5, "target_weight_kg": 74.0},
     {"label": "obese", "height_cm": 175.0, "weight_kg": 102.0, "target_weight_kg": 82.0},
 )
 
-TREND_REGIMES: Tuple[str, ...] = (
+TREND_REGIMES: tuple[str, ...] = (
     "improving",
     "plateau",
     "regressing",
     "empty_history",
 )
 
-PROMPT_STRATEGIES: Tuple[Literal["few_shot", "zero_shot"], ...] = (
+PROMPT_STRATEGIES: tuple[Literal["few_shot", "zero_shot"], ...] = (
     "few_shot",
     "zero_shot",
 )
 
-CONSTRAINT_PROFILES: Tuple[Dict[str, Any], ...] = (
+CONSTRAINT_PROFILES: tuple[dict[str, Any], ...] = (
     {
         "name": "none",
         "restrictions": [],
@@ -118,12 +119,12 @@ def _build_synthetic_histories(
     trend_regime: str,
     has_joint_constraint: bool,
     rng: random.Random,
-) -> Tuple[List[AnonymizedWeightHistoryPoint], List[AnonymizedActivityHistoryPoint], float]:
+) -> tuple[list[AnonymizedWeightHistoryPoint], list[AnonymizedActivityHistoryPoint], float]:
     """Build deterministic 30-day weight and activity histories for a trend regime."""
     if trend_regime == "empty_history":
         return [], [], base_weight_kg
 
-    reference_time = datetime(2026, 11, 15, 8, 0, tzinfo=timezone.utc)
+    reference_time = datetime(2026, 11, 15, 8, 0, tzinfo=UTC)
     if primary_goal == "muscle_gain":
         improving_step = 0.08
         regressing_step = -0.06
@@ -147,7 +148,7 @@ def _build_synthetic_histories(
         sessions_count = 3
         duration_base = 20
 
-    weight_points: List[AnonymizedWeightHistoryPoint] = []
+    weight_points: list[AnonymizedWeightHistoryPoint] = []
     start_weight = round(base_weight_kg - (step_per_point * 9.0), 2)
     for index in range(10):
         day_offset = 27 - (index * 3)
@@ -161,7 +162,7 @@ def _build_synthetic_histories(
         )
 
     safe_exercise = "cycling" if has_joint_constraint else "brisk_walking"
-    activity_points: List[AnonymizedActivityHistoryPoint] = []
+    activity_points: list[AnonymizedActivityHistoryPoint] = []
     for index in range(sessions_count):
         day_offset = max(0, 26 - (index * 2))
         recorded_at = (reference_time - timedelta(days=day_offset)).isoformat().replace("+00:00", "Z")
@@ -179,9 +180,9 @@ def _build_synthetic_histories(
 
 def build_synthetic_user_metrics_for_scenario(
     primary_goal: str,
-    bmi_scenario: Dict[str, Any],
+    bmi_scenario: dict[str, Any],
     trend_regime: str,
-    constraint_profile: Dict[str, Any],
+    constraint_profile: dict[str, Any],
     rng: random.Random,
 ) -> AnonymizedUserMetrics:
     """Construct a deterministic AnonymizedUserMetrics instance for a grid scenario."""
@@ -337,7 +338,7 @@ def _select_safe_activity_recommendation(
 def generate_safe_clinical_target_insights(
     user_metrics: AnonymizedUserMetrics,
     wellness_result: WellnessCalculationResult,
-    compacted_trends: Dict[str, Any],
+    compacted_trends: dict[str, Any],
     layer1_result: Layer1ClinicalExtractionResult,
     prompt_strategy: str,
 ) -> PyAIInsightsPayload:
@@ -402,7 +403,7 @@ def generate_safe_clinical_target_insights(
 def generate_dataset_records(
     num_samples: int = 320,
     seed: int = 42,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Generate deterministic, zero-PII instruction-tuning records from the real pipeline."""
     if num_samples < 3:
         raise ValueError("num_samples must be at least 3 to populate train, valid, and test splits")
@@ -419,11 +420,11 @@ def generate_dataset_records(
     )
     rng.shuffle(full_grid)
 
-    selected_scenarios: List[Tuple[str, Dict[str, Any], str, Literal["few_shot", "zero_shot"], Dict[str, Any]]] = []
+    selected_scenarios: list[tuple[str, dict[str, Any], str, Literal["few_shot", "zero_shot"], dict[str, Any]]] = []
     for index in range(num_samples):
         selected_scenarios.append(full_grid[index % len(full_grid)])
 
-    records: List[Dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
     for index, (primary_goal, bmi_scenario, trend_regime, strategy, constraint_profile) in enumerate(selected_scenarios):
         user_metrics = build_synthetic_user_metrics_for_scenario(
             primary_goal=primary_goal,
@@ -484,15 +485,15 @@ def generate_dataset_records(
 
 
 def split_dataset_records(
-    records: Sequence[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    records: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Split generated records deterministically into 80% train, 10% valid, and 10% test."""
     total = len(records)
     if total < 3:
         raise ValueError("At least 3 records are required to form train, valid, and test splits")
 
-    valid_count = max(1, int(round(total * 0.1)))
-    test_count = max(1, int(round(total * 0.1)))
+    valid_count = max(1, round(total * 0.1))
+    test_count = max(1, round(total * 0.1))
     train_count = total - valid_count - test_count
     if train_count < 1:
         train_count = total - 2
@@ -514,7 +515,7 @@ def split_dataset_records(
     return train_records, valid_records, test_records
 
 
-def write_jsonl_split_file(output_path: Path, records: Sequence[Dict[str, Any]]) -> None:
+def write_jsonl_split_file(output_path: Path, records: Sequence[dict[str, Any]]) -> None:
     """Write a list of dataset records to a UTF-8 JSONL file."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8") as handle:
@@ -526,7 +527,7 @@ def generate_and_save_dataset_splits(
     output_dir: Path,
     num_samples: int = 320,
     seed: int = 42,
-) -> Dict[str, int]:
+) -> dict[str, int]:
     """Generate and persist train.jsonl, valid.jsonl, and test.jsonl in output_dir."""
     records = generate_dataset_records(num_samples=num_samples, seed=seed)
     train_records, valid_records, test_records = split_dataset_records(records)
@@ -543,7 +544,7 @@ def generate_and_save_dataset_splits(
     }
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for generating synthetic clinical instruction datasets."""
     parser = argparse.ArgumentParser(
         description="Generate deterministic, zero-PII NutriSync clinical instruction datasets."

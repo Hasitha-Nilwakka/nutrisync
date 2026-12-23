@@ -52,6 +52,19 @@ func (repo *inMemoryHealthProfileRepository) UpsertHealthProfileWithWeightEntry(
 	return nil
 }
 
+func (repo *inMemoryHealthProfileRepository) UpdateHealthProfileDietaryPreferencesAndRestrictionsForUser(
+	ctx context.Context,
+	userID string,
+	dietaryPreferencesJSON string,
+	dietaryRestrictionsJSON string,
+) error {
+	if profile := repo.profilesByUserID[userID]; profile != nil {
+		profile.DietaryPreferencesJSON = dietaryPreferencesJSON
+		profile.DietaryRestrictionsJSON = dietaryRestrictionsJSON
+	}
+	return nil
+}
+
 func (repo *inMemoryHealthProfileRepository) CreateWeightEntry(ctx context.Context, entry *models.WeightEntry) error {
 	repo.weightsByUserID[entry.UserID] = append(repo.weightsByUserID[entry.UserID], *entry)
 	if profile := repo.profilesByUserID[entry.UserID]; profile != nil {
@@ -62,6 +75,49 @@ func (repo *inMemoryHealthProfileRepository) CreateWeightEntry(ctx context.Conte
 
 func (repo *inMemoryHealthProfileRepository) ListWeightEntriesByUserID(ctx context.Context, userID string) ([]models.WeightEntry, error) {
 	return repo.weightsByUserID[userID], nil
+}
+
+func (repo *inMemoryHealthProfileRepository) UpdateWeightEntryForUser(
+	ctx context.Context,
+	userID string,
+	entryID string,
+	updated *models.WeightEntry,
+) (*models.WeightEntry, error) {
+	entries := repo.weightsByUserID[userID]
+	for index := range entries {
+		if entries[index].ID != entryID {
+			continue
+		}
+		updated.ID = entries[index].ID
+		updated.UserID = entries[index].UserID
+		updated.CreatedAt = entries[index].CreatedAt
+		entries[index] = *updated
+		repo.weightsByUserID[userID] = entries
+		updatedCopy := *updated
+		return &updatedCopy, nil
+	}
+	return nil, nil
+}
+
+func (repo *inMemoryHealthProfileRepository) DeleteWeightEntryForUser(ctx context.Context, userID string, entryID string) (bool, error) {
+	entries := repo.weightsByUserID[userID]
+	for index := range entries {
+		if entries[index].ID != entryID {
+			continue
+		}
+		remaining := append([]models.WeightEntry{}, entries[:index]...)
+		remaining = append(remaining, entries[index+1:]...)
+		repo.weightsByUserID[userID] = remaining
+		return true, nil
+	}
+	return false, nil
+}
+
+func (repo *inMemoryHealthProfileRepository) UpdateHealthProfileCurrentWeightForUser(ctx context.Context, userID string, currentWeightKg float64) error {
+	if profile := repo.profilesByUserID[userID]; profile != nil {
+		profile.CurrentWeightKg = currentWeightKg
+	}
+	return nil
 }
 
 func (repo *inMemoryHealthProfileRepository) CreateActivityEntry(ctx context.Context, entry *models.ActivityEntry) error {
@@ -76,6 +132,47 @@ func (repo *inMemoryHealthProfileRepository) CreateActivityEntry(ctx context.Con
 
 func (repo *inMemoryHealthProfileRepository) ListActivityEntriesByUserID(ctx context.Context, userID string) ([]models.ActivityEntry, error) {
 	return repo.activityByUserID[userID], nil
+}
+
+func (repo *inMemoryHealthProfileRepository) UpdateActivityEntryForUser(
+	ctx context.Context,
+	userID string,
+	entryID string,
+	updated *models.ActivityEntry,
+) (*models.ActivityEntry, error) {
+	entries := repo.activityByUserID[userID]
+	for index := range entries {
+		if entries[index].ID != entryID {
+			continue
+		}
+		for otherIndex := range entries {
+			if otherIndex != index && entries[otherIndex].RecordedAt.Equal(updated.RecordedAt) {
+				return nil, repositories.ErrDuplicateActivityTimestamp
+			}
+		}
+		updated.ID = entries[index].ID
+		updated.UserID = entries[index].UserID
+		updated.CreatedAt = entries[index].CreatedAt
+		entries[index] = *updated
+		repo.activityByUserID[userID] = entries
+		updatedCopy := *updated
+		return &updatedCopy, nil
+	}
+	return nil, nil
+}
+
+func (repo *inMemoryHealthProfileRepository) DeleteActivityEntryForUser(ctx context.Context, userID string, entryID string) (bool, error) {
+	entries := repo.activityByUserID[userID]
+	for index := range entries {
+		if entries[index].ID != entryID {
+			continue
+		}
+		remaining := append([]models.ActivityEntry{}, entries[:index]...)
+		remaining = append(remaining, entries[index+1:]...)
+		repo.activityByUserID[userID] = remaining
+		return true, nil
+	}
+	return false, nil
 }
 
 func (repo *inMemoryHealthProfileRepository) CreateWellnessSnapshot(ctx context.Context, snapshot *models.WellnessSnapshot) error {
@@ -109,6 +206,79 @@ func (repo *inMemoryHealthProfileRepository) ListAIInsightRecordsByUserID(ctx co
 type mockPyAIAnalyticsClient struct {
 	shouldFail       bool
 	capturedPayloads []*health.AnonymizedAIAnalysisPayload
+}
+
+func TestHealthSummariesIncludeActivityWellnessDeltaAndGoalProgress(testingInstance *testing.T) {
+	now := time.Date(2026, time.December, 5, 12, 0, 0, 0, time.UTC)
+	insights := &health.PyAIInsightsPayload{WeeklySummary: "Stay consistent.", MonthlySummary: "Maintain the trend."}
+	profile := &models.HealthProfile{
+		BaselineWeightKg: 80,
+		CurrentWeightKg:  75,
+		TargetWeightKg:   70,
+		PrimaryGoal:      "weight_loss",
+	}
+	wellness := &health.WellnessCalculationResult{WellnessScore: 82.5}
+	activities := []models.ActivityEntry{
+		{DurationMinutes: 45, RecordedAt: now.AddDate(0, 0, -2)},
+		{DurationMinutes: 30, RecordedAt: now.AddDate(0, 0, -10)},
+	}
+	prior := []models.WellnessSnapshot{{WellnessScore: 78, RecordedAt: now.AddDate(0, 0, -3)}}
+
+	enrichHealthSummariesWithMeasuredProgress(insights, profile, wellness, activities, prior, now)
+
+	for _, expected := range []string{
+		"Over the past 7 days, you completed 1 workout (45 min).",
+		"Your wellness score is 82.5 (up 4.5 pts)",
+		"50% progress toward your weight loss goal.",
+		"Stay consistent.",
+	} {
+		if !strings.Contains(insights.WeeklySummary, expected) {
+			testingInstance.Errorf("expected weekly summary to contain %q, got %q", expected, insights.WeeklySummary)
+		}
+	}
+	for _, expected := range []string{
+		"Over the past 30 days, you completed 2 workouts (75 min).",
+		"Your wellness score is 82.5 (up 4.5 pts)",
+		"50% progress toward your weight loss goal.",
+		"Maintain the trend.",
+	} {
+		if !strings.Contains(insights.MonthlySummary, expected) {
+			testingInstance.Errorf("expected monthly summary to contain %q, got %q", expected, insights.MonthlySummary)
+		}
+	}
+	if strings.Contains(insights.WeeklySummary, "AI note:") || strings.Contains(insights.MonthlySummary, "AI note:") {
+		testingInstance.Errorf("expected summaries to omit robotic AI note prefix, got weekly=%q monthly=%q", insights.WeeklySummary, insights.MonthlySummary)
+	}
+}
+
+func TestHealthSummariesHandleSteadyScoreAndRedundantActivityNotes(testingInstance *testing.T) {
+	now := time.Date(2026, time.December, 5, 12, 0, 0, 0, time.UTC)
+	insights := &health.PyAIInsightsPayload{
+		WeeklySummary:  "Logged 1 workout this week.",
+		MonthlySummary: "Completed 1 workout over the month.",
+	}
+	profile := &models.HealthProfile{
+		BaselineWeightKg: 80,
+		CurrentWeightKg:  75,
+		TargetWeightKg:   70,
+		PrimaryGoal:      "weight_loss",
+	}
+	wellness := &health.WellnessCalculationResult{WellnessScore: 80}
+	activities := []models.ActivityEntry{
+		{DurationMinutes: 45, RecordedAt: now.AddDate(0, 0, -2)},
+	}
+	prior := []models.WellnessSnapshot{{WellnessScore: 80.02, RecordedAt: now.AddDate(0, 0, -1)}}
+
+	enrichHealthSummariesWithMeasuredProgress(insights, profile, wellness, activities, prior, now)
+
+	expectedWeekly := "Over the past 7 days, you completed 1 workout (45 min). Your wellness score is 80.0 (steady) with 50% progress toward your weight loss goal."
+	if insights.WeeklySummary != expectedWeekly {
+		testingInstance.Errorf("expected weekly summary %q, got %q", expectedWeekly, insights.WeeklySummary)
+	}
+	expectedMonthly := "Over the past 30 days, you completed 1 workout (45 min). Your wellness score is 80.0 (steady) with 50% progress toward your weight loss goal."
+	if insights.MonthlySummary != expectedMonthly {
+		testingInstance.Errorf("expected monthly summary %q, got %q", expectedMonthly, insights.MonthlySummary)
+	}
 }
 
 func (mock *mockPyAIAnalyticsClient) AnalyzeUserHealthAndGenerateInsights(
@@ -284,6 +454,10 @@ func TestHealthProfileHandlerImperialConversionInvalidBMIAndDuplicateActivityCon
 	if len(exportData.WeightEntries) != 1 || len(exportData.ActivityEntries) != 1 {
 		testingInstance.Fatalf("expected 1 weightEntry and 1 activityEntry in GDPR export, got weights=%d activities=%d", len(exportData.WeightEntries), len(exportData.ActivityEntries))
 	}
+
+	if len(exportData.WellnessHistory) < 1 || exportData.WellnessHistory[0].RecordedAt.IsZero() {
+		testingInstance.Fatalf("expected wellnessHistory with recordedAt timestamps in GDPR export, got %d entries", len(exportData.WellnessHistory))
+	}
 }
 
 // TestHealthProfileHandlerWellnessRecalculationGoalChangeVersioningAndCachedFallback verifies:
@@ -453,5 +627,461 @@ func TestHealthProfileHandlerWellnessRecalculationGoalChangeVersioningAndCachedF
 
 	if dashResp.HealthProfile == nil || dashResp.LatestWellness == nil || dashResp.LatestInsights == nil || len(dashResp.InsightHistory) != 2 {
 		testingInstance.Errorf("unexpected dashboard payload: %+v", dashResp)
+	}
+}
+
+// buildAuthenticatedHealthProfileTestHandler constructs a HealthProfileHandler with a single active session.
+func buildAuthenticatedHealthProfileTestHandler(
+	testingInstance *testing.T,
+	healthRepo *inMemoryHealthProfileRepository,
+	userID string,
+	sessionID string,
+	jwtSecret string,
+) (*HealthProfileHandler, string) {
+	testingInstance.Helper()
+
+	sessionRepo := &mockUserSessionRepository{
+		activeSessionByID: &models.Session{
+			ID:        sessionID,
+			UserID:    userID,
+			Revoked:   false,
+			ExpiresAt: time.Now().UTC().Add(time.Hour),
+			User: models.User{
+				ID:        userID,
+				Email:     "entries-user@example.com",
+				Consented: true,
+			},
+		},
+	}
+	handler, initError := NewHealthProfileHandler(healthRepo, sessionRepo, jwtSecret)
+	if initError != nil {
+		testingInstance.Fatalf("expected NewHealthProfileHandler to succeed, got: %v", initError)
+	}
+	accessToken, _ := auth.GenerateSignedAccessToken(userID, sessionID, jwtSecret, 15*time.Minute)
+	return handler, accessToken
+}
+
+// TestHealthProfileHandlerUpdateAndDeleteWeightEntries verifies weight entry update/delete,
+// profile current weight synchronization, cross-user 404 isolation, and unauthenticated 401 rejection.
+func TestHealthProfileHandlerUpdateAndDeleteWeightEntries(testingInstance *testing.T) {
+	jwtSecret := "test-weight-edit-jwt-secret"
+	userID := "weight-owner-user"
+	otherUserID := "weight-other-user"
+	healthRepo := newInMemoryHealthProfileRepository()
+
+	firstTimestamp := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	secondTimestamp := firstTimestamp.Add(24 * time.Hour)
+	healthRepo.profilesByUserID[userID] = &models.HealthProfile{
+		ID:                "profile-weight-1",
+		UserID:            userID,
+		HeightCm:          175,
+		CurrentWeightKg:   70,
+		BaselineWeightKg:  80,
+		TargetWeightKg:    68,
+		PrimaryGoal:       "weight_loss",
+		AllowAIProcessing: false,
+	}
+	healthRepo.weightsByUserID[userID] = []models.WeightEntry{
+		{ID: "weight-old", UserID: userID, WeightKg: 75, RawValue: 75, RawUnit: "kg", RecordedAt: firstTimestamp},
+		{ID: "weight-new", UserID: userID, WeightKg: 70, RawValue: 70, RawUnit: "kg", RecordedAt: secondTimestamp},
+	}
+	healthRepo.weightsByUserID[otherUserID] = []models.WeightEntry{
+		{ID: "weight-other", UserID: otherUserID, WeightKg: 82, RawValue: 82, RawUnit: "kg", RecordedAt: firstTimestamp},
+	}
+
+	handler, accessToken := buildAuthenticatedHealthProfileTestHandler(testingInstance, healthRepo, userID, "session-weight-1", jwtSecret)
+
+	// Unauthenticated PUT and DELETE are rejected with 401.
+	unauthenticatedUpdateReq := httptest.NewRequest(http.MethodPut, "/api/health/weight/weight-old", bytes.NewReader([]byte(`{"weight":76,"unit":"kg"}`)))
+	unauthenticatedUpdateReq.SetPathValue("id", "weight-old")
+	unauthenticatedUpdateRec := httptest.NewRecorder()
+	handler.HandleUpdateWeightEntry(unauthenticatedUpdateRec, unauthenticatedUpdateReq)
+	if unauthenticatedUpdateRec.Code != http.StatusUnauthorized {
+		testingInstance.Fatalf("expected 401 for unauthenticated weight update, got %d", unauthenticatedUpdateRec.Code)
+	}
+
+	unauthenticatedDeleteReq := httptest.NewRequest(http.MethodDelete, "/api/health/weight/weight-old", nil)
+	unauthenticatedDeleteReq.SetPathValue("id", "weight-old")
+	unauthenticatedDeleteRec := httptest.NewRecorder()
+	handler.HandleDeleteWeightEntry(unauthenticatedDeleteRec, unauthenticatedDeleteReq)
+	if unauthenticatedDeleteRec.Code != http.StatusUnauthorized {
+		testingInstance.Fatalf("expected 401 for unauthenticated weight delete, got %d", unauthenticatedDeleteRec.Code)
+	}
+
+	// Update the older entry; latest entry remains weight-new (70 kg).
+	updateBody, _ := json.Marshal(LogWeightEntryRequestPayload{Weight: 76, Unit: "kg", RecordedAt: &firstTimestamp})
+	updateReq := httptest.NewRequest(http.MethodPut, "/api/health/weight/weight-old", bytes.NewReader(updateBody))
+	updateReq.SetPathValue("id", "weight-old")
+	updateReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	updateRec := httptest.NewRecorder()
+	handler.HandleUpdateWeightEntry(updateRec, updateReq)
+	if updateRec.Code != http.StatusOK {
+		testingInstance.Fatalf("expected 200 updating weight entry, got %d (%s)", updateRec.Code, updateRec.Body.String())
+	}
+	var updatedWeight models.WeightEntry
+	if decodeError := json.Unmarshal(updateRec.Body.Bytes(), &updatedWeight); decodeError != nil {
+		testingInstance.Fatalf("failed to decode updated weight entry: %v", decodeError)
+	}
+	if updatedWeight.ID != "weight-old" || updatedWeight.WeightKg != 76 {
+		testingInstance.Errorf("expected updated weight-old with 76 kg, got %+v", updatedWeight)
+	}
+	if healthRepo.profilesByUserID[userID].CurrentWeightKg != 70 {
+		testingInstance.Errorf("expected CurrentWeightKg to stay at latest entry 70, got %.2f", healthRepo.profilesByUserID[userID].CurrentWeightKg)
+	}
+
+	// Invalid bounds are rejected with 400.
+	invalidWeightBody, _ := json.Marshal(LogWeightEntryRequestPayload{Weight: 500, Unit: "kg", RecordedAt: &firstTimestamp})
+	invalidWeightReq := httptest.NewRequest(http.MethodPut, "/api/health/weight/weight-old", bytes.NewReader(invalidWeightBody))
+	invalidWeightReq.SetPathValue("id", "weight-old")
+	invalidWeightReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	invalidWeightRec := httptest.NewRecorder()
+	handler.HandleUpdateWeightEntry(invalidWeightRec, invalidWeightReq)
+	if invalidWeightRec.Code != http.StatusBadRequest {
+		testingInstance.Fatalf("expected 400 for out-of-range weight, got %d", invalidWeightRec.Code)
+	}
+
+	// Updating another user's entry returns 404 and leaves it intact.
+	otherUpdateBody, _ := json.Marshal(LogWeightEntryRequestPayload{Weight: 60, Unit: "kg", RecordedAt: &firstTimestamp})
+	otherUpdateReq := httptest.NewRequest(http.MethodPut, "/api/health/weight/weight-other", bytes.NewReader(otherUpdateBody))
+	otherUpdateReq.SetPathValue("id", "weight-other")
+	otherUpdateReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	otherUpdateRec := httptest.NewRecorder()
+	handler.HandleUpdateWeightEntry(otherUpdateRec, otherUpdateReq)
+	if otherUpdateRec.Code != http.StatusNotFound {
+		testingInstance.Fatalf("expected 404 updating another user's weight entry, got %d", otherUpdateRec.Code)
+	}
+	if healthRepo.weightsByUserID[otherUserID][0].WeightKg != 82 {
+		testingInstance.Fatalf("expected other user's weight entry to remain unchanged")
+	}
+
+	// Deleting another user's entry returns 404 and leaves it intact.
+	otherDeleteReq := httptest.NewRequest(http.MethodDelete, "/api/health/weight/weight-other", nil)
+	otherDeleteReq.SetPathValue("id", "weight-other")
+	otherDeleteReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	otherDeleteRec := httptest.NewRecorder()
+	handler.HandleDeleteWeightEntry(otherDeleteRec, otherDeleteReq)
+	if otherDeleteRec.Code != http.StatusNotFound {
+		testingInstance.Fatalf("expected 404 deleting another user's weight entry, got %d", otherDeleteRec.Code)
+	}
+	if len(healthRepo.weightsByUserID[otherUserID]) != 1 {
+		testingInstance.Fatalf("expected other user's weight entry to remain after cross-user delete attempt")
+	}
+
+	// Deleting the latest entry syncs CurrentWeightKg to the latest remaining entry (76 kg).
+	deleteLatestReq := httptest.NewRequest(http.MethodDelete, "/api/health/weight/weight-new", nil)
+	deleteLatestReq.SetPathValue("id", "weight-new")
+	deleteLatestReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	deleteLatestRec := httptest.NewRecorder()
+	handler.HandleDeleteWeightEntry(deleteLatestRec, deleteLatestReq)
+	if deleteLatestRec.Code != http.StatusOK {
+		testingInstance.Fatalf("expected 200 deleting weight entry, got %d (%s)", deleteLatestRec.Code, deleteLatestRec.Body.String())
+	}
+	if healthRepo.profilesByUserID[userID].CurrentWeightKg != 76 {
+		testingInstance.Errorf("expected CurrentWeightKg to sync to 76 after deleting latest entry, got %.2f", healthRepo.profilesByUserID[userID].CurrentWeightKg)
+	}
+
+	// Deleting the last remaining entry keeps CurrentWeightKg unchanged and removes the entry.
+	deleteLastReq := httptest.NewRequest(http.MethodDelete, "/api/health/weight/weight-old", nil)
+	deleteLastReq.SetPathValue("id", "weight-old")
+	deleteLastReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	deleteLastRec := httptest.NewRecorder()
+	handler.HandleDeleteWeightEntry(deleteLastRec, deleteLastReq)
+	if deleteLastRec.Code != http.StatusOK {
+		testingInstance.Fatalf("expected 200 deleting final weight entry, got %d", deleteLastRec.Code)
+	}
+	if len(healthRepo.weightsByUserID[userID]) != 0 {
+		testingInstance.Errorf("expected all weight entries removed, got %d", len(healthRepo.weightsByUserID[userID]))
+	}
+	if healthRepo.profilesByUserID[userID].CurrentWeightKg != 76 {
+		testingInstance.Errorf("expected CurrentWeightKg to remain 76 when no entries remain, got %.2f", healthRepo.profilesByUserID[userID].CurrentWeightKg)
+	}
+
+	// Deleting a missing entry returns 404.
+	missingDeleteReq := httptest.NewRequest(http.MethodDelete, "/api/health/weight/missing-weight", nil)
+	missingDeleteReq.SetPathValue("id", "missing-weight")
+	missingDeleteReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	missingDeleteRec := httptest.NewRecorder()
+	handler.HandleDeleteWeightEntry(missingDeleteRec, missingDeleteReq)
+	if missingDeleteRec.Code != http.StatusNotFound {
+		testingInstance.Fatalf("expected 404 deleting missing weight entry, got %d", missingDeleteRec.Code)
+	}
+
+	// WellnessSnapshots were recalculated on mutations (2 updates/deletes succeeded before final check).
+	if len(healthRepo.wellnessByUserID[userID]) < 3 {
+		testingInstance.Errorf("expected wellness snapshots recalculated after weight mutations, got %d", len(healthRepo.wellnessByUserID[userID]))
+	}
+}
+
+// TestHealthProfileHandlerUpdateAndDeleteActivityEntries verifies activity entry update/delete,
+// duplicate timestamp 409, validation errors, cross-user 404 isolation, and unauthenticated 401 rejection.
+func TestHealthProfileHandlerUpdateAndDeleteActivityEntries(testingInstance *testing.T) {
+	jwtSecret := "test-activity-edit-jwt-secret"
+	userID := "activity-owner-user"
+	otherUserID := "activity-other-user"
+	healthRepo := newInMemoryHealthProfileRepository()
+
+	firstTimestamp := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	secondTimestamp := firstTimestamp.Add(2 * time.Hour)
+	otherTimestamp := firstTimestamp.Add(4 * time.Hour)
+	healthRepo.profilesByUserID[userID] = &models.HealthProfile{
+		ID:                "profile-activity-1",
+		UserID:            userID,
+		HeightCm:          170,
+		CurrentWeightKg:   65,
+		BaselineWeightKg:  70,
+		TargetWeightKg:    62,
+		PrimaryGoal:       "general_fitness",
+		AllowAIProcessing: false,
+	}
+	healthRepo.activityByUserID[userID] = []models.ActivityEntry{
+		{ID: "activity-one", UserID: userID, ExerciseType: "running", DurationMinutes: 30, Intensity: "moderate", Notes: "easy", RecordedAt: firstTimestamp},
+		{ID: "activity-two", UserID: userID, ExerciseType: "cycling", DurationMinutes: 45, Intensity: "high", Notes: "hills", RecordedAt: secondTimestamp},
+	}
+	healthRepo.activityByUserID[otherUserID] = []models.ActivityEntry{
+		{ID: "activity-other", UserID: otherUserID, ExerciseType: "swimming", DurationMinutes: 60, Intensity: "high", RecordedAt: otherTimestamp},
+	}
+
+	handler, accessToken := buildAuthenticatedHealthProfileTestHandler(testingInstance, healthRepo, userID, "session-activity-1", jwtSecret)
+
+	// Unauthenticated PUT and DELETE are rejected with 401.
+	unauthenticatedUpdateReq := httptest.NewRequest(http.MethodPut, "/api/health/activity/activity-one", bytes.NewReader([]byte(`{"exerciseType":"running","durationMinutes":30,"intensity":"moderate","recordedAt":"2026-12-01T09:00:00Z"}`)))
+	unauthenticatedUpdateReq.SetPathValue("id", "activity-one")
+	unauthenticatedUpdateRec := httptest.NewRecorder()
+	handler.HandleUpdateActivityEntry(unauthenticatedUpdateRec, unauthenticatedUpdateReq)
+	if unauthenticatedUpdateRec.Code != http.StatusUnauthorized {
+		testingInstance.Fatalf("expected 401 for unauthenticated activity update, got %d", unauthenticatedUpdateRec.Code)
+	}
+
+	unauthenticatedDeleteReq := httptest.NewRequest(http.MethodDelete, "/api/health/activity/activity-one", nil)
+	unauthenticatedDeleteReq.SetPathValue("id", "activity-one")
+	unauthenticatedDeleteRec := httptest.NewRecorder()
+	handler.HandleDeleteActivityEntry(unauthenticatedDeleteRec, unauthenticatedDeleteReq)
+	if unauthenticatedDeleteRec.Code != http.StatusUnauthorized {
+		testingInstance.Fatalf("expected 401 for unauthenticated activity delete, got %d", unauthenticatedDeleteRec.Code)
+	}
+
+	// Valid update succeeds.
+	updatePayload := LogActivityEntryRequestPayload{
+		ExerciseType:    "trail running",
+		DurationMinutes: 50,
+		Intensity:       "high",
+		Notes:           "updated session",
+		RecordedAt:      firstTimestamp,
+	}
+	updateBody, _ := json.Marshal(updatePayload)
+	updateReq := httptest.NewRequest(http.MethodPut, "/api/health/activity/activity-one", bytes.NewReader(updateBody))
+	updateReq.SetPathValue("id", "activity-one")
+	updateReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	updateRec := httptest.NewRecorder()
+	handler.HandleUpdateActivityEntry(updateRec, updateReq)
+	if updateRec.Code != http.StatusOK {
+		testingInstance.Fatalf("expected 200 updating activity entry, got %d (%s)", updateRec.Code, updateRec.Body.String())
+	}
+	var updatedActivity models.ActivityEntry
+	if decodeError := json.Unmarshal(updateRec.Body.Bytes(), &updatedActivity); decodeError != nil {
+		testingInstance.Fatalf("failed to decode updated activity entry: %v", decodeError)
+	}
+	if updatedActivity.ID != "activity-one" || updatedActivity.ExerciseType != "trail running" || updatedActivity.DurationMinutes != 50 || updatedActivity.Intensity != "high" {
+		testingInstance.Errorf("unexpected updated activity entry: %+v", updatedActivity)
+	}
+
+	// Duplicate timestamp on update returns 409 Conflict.
+	duplicatePayload := updatePayload
+	duplicatePayload.RecordedAt = secondTimestamp
+	duplicateBody, _ := json.Marshal(duplicatePayload)
+	duplicateReq := httptest.NewRequest(http.MethodPut, "/api/health/activity/activity-one", bytes.NewReader(duplicateBody))
+	duplicateReq.SetPathValue("id", "activity-one")
+	duplicateReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	duplicateRec := httptest.NewRecorder()
+	handler.HandleUpdateActivityEntry(duplicateRec, duplicateReq)
+	if duplicateRec.Code != http.StatusConflict {
+		testingInstance.Fatalf("expected 409 for duplicate activity timestamp on update, got %d", duplicateRec.Code)
+	}
+
+	// Validation failures return 400.
+	invalidPayloads := []LogActivityEntryRequestPayload{
+		{ExerciseType: "", DurationMinutes: 30, Intensity: "moderate", RecordedAt: firstTimestamp},
+		{ExerciseType: "running", DurationMinutes: 0, Intensity: "moderate", RecordedAt: firstTimestamp},
+		{ExerciseType: "running", DurationMinutes: 1441, Intensity: "moderate", RecordedAt: firstTimestamp},
+		{ExerciseType: "running", DurationMinutes: 30, Intensity: "", RecordedAt: firstTimestamp},
+		{ExerciseType: "running", DurationMinutes: 30, Intensity: "moderate", RecordedAt: time.Time{}},
+	}
+	for _, invalidPayload := range invalidPayloads {
+		invalidBody, _ := json.Marshal(invalidPayload)
+		invalidReq := httptest.NewRequest(http.MethodPut, "/api/health/activity/activity-one", bytes.NewReader(invalidBody))
+		invalidReq.SetPathValue("id", "activity-one")
+		invalidReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+		invalidRec := httptest.NewRecorder()
+		handler.HandleUpdateActivityEntry(invalidRec, invalidReq)
+		if invalidRec.Code != http.StatusBadRequest {
+			testingInstance.Fatalf("expected 400 for invalid activity update payload %+v, got %d", invalidPayload, invalidRec.Code)
+		}
+	}
+
+	// Updating or deleting another user's entry returns 404 and leaves it intact.
+	otherUpdateReq := httptest.NewRequest(http.MethodPut, "/api/health/activity/activity-other", bytes.NewReader(updateBody))
+	otherUpdateReq.SetPathValue("id", "activity-other")
+	otherUpdateReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	otherUpdateRec := httptest.NewRecorder()
+	handler.HandleUpdateActivityEntry(otherUpdateRec, otherUpdateReq)
+	if otherUpdateRec.Code != http.StatusNotFound {
+		testingInstance.Fatalf("expected 404 updating another user's activity entry, got %d", otherUpdateRec.Code)
+	}
+
+	otherDeleteReq := httptest.NewRequest(http.MethodDelete, "/api/health/activity/activity-other", nil)
+	otherDeleteReq.SetPathValue("id", "activity-other")
+	otherDeleteReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	otherDeleteRec := httptest.NewRecorder()
+	handler.HandleDeleteActivityEntry(otherDeleteRec, otherDeleteReq)
+	if otherDeleteRec.Code != http.StatusNotFound {
+		testingInstance.Fatalf("expected 404 deleting another user's activity entry, got %d", otherDeleteRec.Code)
+	}
+	if len(healthRepo.activityByUserID[otherUserID]) != 1 {
+		testingInstance.Fatalf("expected other user's activity entry to remain after cross-user delete attempt")
+	}
+
+	// Deleting the user's entry succeeds and removes only that entry.
+	deleteReq := httptest.NewRequest(http.MethodDelete, "/api/health/activity/activity-two", nil)
+	deleteReq.SetPathValue("id", "activity-two")
+	deleteReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	deleteRec := httptest.NewRecorder()
+	handler.HandleDeleteActivityEntry(deleteRec, deleteReq)
+	if deleteRec.Code != http.StatusOK {
+		testingInstance.Fatalf("expected 200 deleting activity entry, got %d (%s)", deleteRec.Code, deleteRec.Body.String())
+	}
+	if len(healthRepo.activityByUserID[userID]) != 1 || healthRepo.activityByUserID[userID][0].ID != "activity-one" {
+		testingInstance.Errorf("expected only activity-one to remain, got %+v", healthRepo.activityByUserID[userID])
+	}
+
+	// Deleting again returns 404.
+	missingDeleteReq := httptest.NewRequest(http.MethodDelete, "/api/health/activity/activity-two", nil)
+	missingDeleteReq.SetPathValue("id", "activity-two")
+	missingDeleteReq.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	missingDeleteRec := httptest.NewRecorder()
+	handler.HandleDeleteActivityEntry(missingDeleteRec, missingDeleteReq)
+	if missingDeleteRec.Code != http.StatusNotFound {
+		testingInstance.Fatalf("expected 404 deleting missing activity entry, got %d", missingDeleteRec.Code)
+	}
+
+	if len(healthRepo.wellnessByUserID[userID]) < 2 {
+		testingInstance.Errorf("expected wellness snapshots recalculated after activity mutations, got %d", len(healthRepo.wellnessByUserID[userID]))
+	}
+}
+
+// TestHealthProfileSaveSyncsOverlappingSelectionsToNutritionPreference verifies saving Part 1 HealthProfile
+// merges overlapping dietary preferences/restrictions into an existing Part 2 NutritionPreference while
+// preserving Part 2-only slugs, custom tags, calorie/macronutrient targets, and meal settings.
+func TestHealthProfileSaveSyncsOverlappingSelectionsToNutritionPreference(testingInstance *testing.T) {
+	testingInstance.Setenv("DATA_ENCRYPTION_KEY_FILE", "")
+	testingInstance.Setenv("DATA_ENCRYPTION_KEY", "")
+
+	jwtSecret := "test-health-profile-sync-jwt-secret"
+	userID := "health-profile-sync-user"
+	healthRepo := newInMemoryHealthProfileRepository()
+	nutritionPreferenceRepo := newInMemoryNutritionPreferenceRepository()
+	handler, accessToken := buildAuthenticatedHealthProfileTestHandler(
+		testingInstance,
+		healthRepo,
+		userID,
+		"session-health-sync-1",
+		jwtSecret,
+	)
+	handler.SetNutritionAnalyticsDependencies(nil, nutritionPreferenceRepo, nil)
+
+	if _, seedError := nutritionPreferenceRepo.UpsertNutritionPreferenceForUser(context.Background(), &models.NutritionPreference{
+		ID:                      "preference-sync-1",
+		UserID:                  userID,
+		Timezone:                "Europe/Helsinki",
+		DietaryPreferencesJSON:  `["omnivore","flexitarian","tomato"]`,
+		AllergiesJSON:           `["peanuts","tree-nuts","milk-dairy","tomato"]`,
+		DislikedIngredientsJSON: `["mushrooms"]`,
+		CuisinePreferencesJSON:  `["Italian","Mediterranean"]`,
+		CalorieTargetKcal:       2345,
+		ProteinTargetG:          150,
+		CarbsTargetG:            240,
+		FatsTargetG:             75,
+		MealsPerDay:             4,
+		SnacksPerDay:            2,
+		MealStructureJSON:       `["breakfast","lunch","snack","dinner"]`,
+		PreferredMealTimesJSON:  `{"breakfast":"2026-01-01T08:00:00+02:00"}`,
+	}); seedError != nil {
+		testingInstance.Fatalf("failed to seed existing nutrition preference: %v", seedError)
+	}
+
+	allowAIProcessing := false
+	savePayload := SaveHealthProfileRequestPayload{
+		Age:                  32,
+		Gender:               "female",
+		Height:               172.0,
+		HeightUnit:           "cm",
+		CurrentWeight:        66.0,
+		TargetWeight:         62.0,
+		WeightUnit:           "kg",
+		OccupationType:       "sedentary_desk",
+		ActivityLevel:        "moderate",
+		PrimaryGoal:          "weight_loss",
+		TargetActivityLevel:  "active",
+		TargetWeeklyDays:     5,
+		WeeklyActivityDays:   4,
+		ExerciseTypes:        []string{"cardio"},
+		SessionDuration:      "30_60_min",
+		FitnessLevel:         "intermediate",
+		PreferredEnvironment: "gym",
+		PreferredTimeOfDay:   "morning",
+		EnduranceMinutes:     20,
+		PushupsCount:         10,
+		SquatsCount:          20,
+		DietaryPreferences:   []string{"vegetarian", "high_protein", "intermittent_fasting"},
+		DietaryRestrictions:  []string{"gluten_free", "low_sodium", "soy_free"},
+		SleepHours:           7.5,
+		WaterLiters:          2.2,
+		AllowAIProcessing:    &allowAIProcessing,
+	}
+
+	encodedBody, _ := json.Marshal(savePayload)
+	saveRequest := httptest.NewRequest(http.MethodPut, "/api/health/profile", bytes.NewReader(encodedBody))
+	saveRequest.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	saveRecorder := httptest.NewRecorder()
+	handler.HandleSaveHealthProfile(saveRecorder, saveRequest)
+
+	if saveRecorder.Code != http.StatusOK {
+		testingInstance.Fatalf("expected 200 OK saving health profile, got %d (%s)", saveRecorder.Code, saveRecorder.Body.String())
+	}
+
+	syncedPreference, lookupError := nutritionPreferenceRepo.FindNutritionPreferenceByUserID(context.Background(), userID)
+	if lookupError != nil || syncedPreference == nil {
+		testingInstance.Fatalf("expected existing nutrition preference to remain saved, got preference=%+v err=%v", syncedPreference, lookupError)
+	}
+
+	syncedDiets := unmarshalStringSliceJSON(syncedPreference.DietaryPreferencesJSON)
+	for _, expectedDiet := range []string{"flexitarian", "tomato", "vegetarian", "high-protein", "gluten-free"} {
+		if !sliceContainsExactValue(syncedDiets, expectedDiet) {
+			testingInstance.Errorf("expected synced nutrition dietary preferences to include %q, got %v", expectedDiet, syncedDiets)
+		}
+	}
+	if sliceContainsExactValue(syncedDiets, "omnivore") {
+		testingInstance.Errorf("expected overlapping omnivore preference to be replaced, got %v", syncedDiets)
+	}
+
+	syncedAllergies := unmarshalStringSliceJSON(syncedPreference.AllergiesJSON)
+	for _, expectedAllergy := range []string{"peanuts", "tomato", "soy"} {
+		if !sliceContainsExactValue(syncedAllergies, expectedAllergy) {
+			testingInstance.Errorf("expected synced nutrition allergies to include %q, got %v", expectedAllergy, syncedAllergies)
+		}
+	}
+	for _, replacedAllergy := range []string{"tree-nuts", "milk-dairy"} {
+		if sliceContainsExactValue(syncedAllergies, replacedAllergy) {
+			testingInstance.Errorf("expected overlapping allergy %q to be replaced by updated Part 1 restrictions, got %v", replacedAllergy, syncedAllergies)
+		}
+	}
+
+	if syncedPreference.CalorieTargetKcal != 2345 ||
+		syncedPreference.ProteinTargetG != 150 ||
+		syncedPreference.CarbsTargetG != 240 ||
+		syncedPreference.FatsTargetG != 75 ||
+		syncedPreference.MealsPerDay != 4 ||
+		syncedPreference.SnacksPerDay != 2 ||
+		syncedPreference.Timezone != "Europe/Helsinki" {
+		testingInstance.Errorf("expected calorie, macro, meal, and timezone settings to be preserved, got %+v", syncedPreference)
 	}
 }

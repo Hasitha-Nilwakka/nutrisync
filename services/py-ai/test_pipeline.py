@@ -3,7 +3,6 @@
 import json
 
 import httpx
-
 from analytics.wellness_engine import (
     calculate_deterministic_wellness_and_milestones,
     compact_historical_metrics_for_ai_context,
@@ -302,3 +301,78 @@ def test_layer3_falls_back_deterministically_when_offline_timeout_429_or_malform
         http_client=malformed_client,
     )
     assert len(malformed_insights.recommendations) >= 1
+
+
+def test_layer1_and_layer3_block_nut_allergy_and_vegan_preference_items() -> None:
+    metrics = _build_synthetic_user_metrics(
+        restrictions=["nut_allergy"],
+        medical_conditions="",
+    )
+    metrics.preferences = ["walking", "vegan"]
+    wellness = calculate_deterministic_wellness_and_milestones(metrics)
+    compacted = compact_historical_metrics_for_ai_context(metrics.weight_history, metrics.activity_history)
+    layer1 = extract_clinical_constraints_and_scrub_pii(metrics)
+
+    for expected_term in ("peanut butter", "almonds", "yogurt", "shrimp", "chicken"):
+        assert expected_term in layer1.forbidden_terms
+
+    unsafe_llm_json = json.dumps(
+        {
+            "health_status_analysis": f"Current BMI is {wellness.bmi:.1f} with Wellness Score {wellness.wellness_score:.1f}/100.",
+            "progress_evaluation": "Steady fat loss progress.",
+            "recommendations": [
+                {
+                    "title": "Peanut Butter & Almond Snack",
+                    "category": "nutrition",
+                    "priority": "high",
+                    "action": "Have two tablespoons of peanut butter with sliced almonds.",
+                    "expected_impact": "Boosts calories.",
+                },
+                {
+                    "title": "Greek Yogurt Bowl",
+                    "category": "nutrition",
+                    "priority": "medium",
+                    "action": "Eat Greek yogurt for breakfast.",
+                    "expected_impact": "Adds protein.",
+                },
+                {
+                    "title": "Grilled Chicken & Shrimp",
+                    "category": "nutrition",
+                    "priority": "medium",
+                    "action": "Pair grilled chicken with sauteed shrimp.",
+                    "expected_impact": "High protein meal.",
+                },
+                {
+                    "title": "Lentil & Quinoa Bowl",
+                    "category": "nutrition",
+                    "priority": "high",
+                    "action": "Include lentils, chickpeas, and steamed greens at lunch.",
+                    "expected_impact": "Supports plant-based protein intake.",
+                },
+            ],
+            "weekly_summary": "Keep up the brisk walking.",
+            "monthly_summary": "Steady trajectory.",
+        }
+    )
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"choices": [{"message": {"content": unsafe_llm_json}}]})
+        )
+    )
+    config = LLMClientConfiguration(api_url="https://mock-llm.local/v1/chat/completions", model="llama3.1")
+    insights = generate_validated_ai_insights(
+        user_metrics=metrics,
+        wellness_result=wellness,
+        compacted_trends=compacted,
+        layer1_result=layer1,
+        configuration=config,
+        http_client=client,
+    )
+
+    titles = [rec.title for rec in insights.recommendations]
+    assert "Peanut Butter & Almond Snack" not in titles
+    assert "Greek Yogurt Bowl" not in titles
+    assert "Grilled Chicken & Shrimp" not in titles
+    assert "Lentil & Quinoa Bowl" in titles
+    assert any(rec.category == "nutrition" for rec in insights.recommendations)

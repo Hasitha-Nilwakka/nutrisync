@@ -16,10 +16,10 @@ func TestGormUserSessionRepositoryTwoFactorMethodsValidationAndDryRunExecution(t
 		testingInstance.Fatalf("failed to initialize repository: %v", initErr)
 	}
 
-	var twoFactorRepo TwoFactorRepository = repository
-	if twoFactorRepo == nil {
+	if repository == nil {
 		testingInstance.Fatal("expected repository to implement TwoFactorRepository")
 	}
+	var _ TwoFactorRepository = repository
 
 	if err := repository.SetPendingTwoFactorSecret(ctx, "", "SECRET123"); err == nil {
 		testingInstance.Fatal("expected error when userID is empty in SetPendingTwoFactorSecret")

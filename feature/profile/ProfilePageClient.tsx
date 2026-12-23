@@ -2,14 +2,24 @@
 // LogoutButton, GdprExportButton, TwoFactorSecurityCard, HealthProfileSettingsForm, and PrivacyAndAccountDeletionCard.
 "use client"
 
-import { useState } from "react"
-import Link from "next/link"
-import { ArrowLeft, Mail, ShieldCheck } from "lucide-react"
-import { ThemeToggle } from "@/components/theme/ThemeToggle"
-import LogoutButton from "@/components/ui/LogoutButton"
+import { useEffect, useRef, useState, type MouseEvent } from "react"
+import { useRouter } from "next/navigation"
+import { AlertCircle, Loader2, Mail, ShieldCheck } from "lucide-react"
+import { AuthenticatedAppShell } from "@/components/layout/AuthenticatedAppShell"
+import { Button } from "@/components/ui/button"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import { GdprExportButton } from "@/feature/dashboard/GdprExportButton"
-import { NutriSyncBrand } from "@/feature/landing/NutriSyncBrand"
-import { HealthProfileSettingsForm } from "@/feature/profile/HealthProfileSettingsForm"
+import {
+  HealthProfileSettingsForm,
+  type HealthProfileSettingsFormHandle,
+} from "@/feature/profile/HealthProfileSettingsForm"
 import { PrivacyAndAccountDeletionCard } from "@/feature/profile/PrivacyAndAccountDeletionCard"
 import { TwoFactorSecurityCard } from "@/feature/profile/TwoFactorSecurityCard"
 import type { AuthenticatedSession } from "@/lib/auth/requireAuthentication"
@@ -19,44 +29,83 @@ interface ProfilePageClientProps {
 }
 
 export function ProfilePageClient({ session }: ProfilePageClientProps) {
+  const router = useRouter()
+  const healthProfileFormRef = useRef<HealthProfileSettingsFormHandle>(null)
   const [twoFactorEnabled, setTwoFactorEnabled] = useState(
     session.twoFactorEnabled
   )
+  const [isHealthProfileDirty, setIsHealthProfileDirty] = useState(false)
+  const [pendingNavigationHref, setPendingNavigationHref] = useState<
+    string | null
+  >(null)
+  const [isSavingBeforeLeave, setIsSavingBeforeLeave] = useState(false)
+
+  useEffect(() => {
+    if (!isHealthProfileDirty) {
+      return
+    }
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ""
+    }
+    window.addEventListener("beforeunload", handleBeforeUnload)
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload)
+    }
+  }, [isHealthProfileDirty])
+
+  const handleGuardedNavigationClick = (
+    event: MouseEvent<HTMLAnchorElement>,
+    destinationHref: string
+  ) => {
+    if (!isHealthProfileDirty) {
+      return
+    }
+    event.preventDefault()
+    setPendingNavigationHref(destinationHref)
+  }
+
+  const handleStayOnPage = () => {
+    setPendingNavigationHref(null)
+  }
+
+  const handleDiscardAndLeave = () => {
+    const destinationHref = pendingNavigationHref
+    setPendingNavigationHref(null)
+    setIsHealthProfileDirty(false)
+    if (destinationHref) {
+      router.push(destinationHref)
+    }
+  }
+
+  const handleSaveAndLeave = async () => {
+    const destinationHref = pendingNavigationHref
+    if (!destinationHref || !healthProfileFormRef.current) {
+      return
+    }
+    setIsSavingBeforeLeave(true)
+    try {
+      const didSaveSucceed = await healthProfileFormRef.current.submit()
+      setPendingNavigationHref(null)
+      if (didSaveSucceed) {
+        setIsHealthProfileDirty(false)
+        router.push(destinationHref)
+      }
+    } finally {
+      setIsSavingBeforeLeave(false)
+    }
+  }
 
   return (
-    <div className="relative min-h-screen bg-background">
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed inset-0 -z-10 bg-[radial-gradient(ellipse_at_top,_rgba(11,116,184,0.10),_transparent_55%),radial-gradient(ellipse_at_bottom_right,_rgba(24,169,153,0.08),_transparent_50%)] dark:bg-[radial-gradient(ellipse_at_top,_rgba(47,168,230,0.14),_transparent_55%),radial-gradient(ellipse_at_bottom_right,_rgba(41,208,187,0.10),_transparent_50%)]"
-      />
-
-      {/* Sticky Branded Header matching /dashboard */}
-      <header className="sticky top-0 z-40 w-full border-b border-border/70 bg-background/85 backdrop-blur-md">
-        <div className="mx-auto flex h-16 w-full max-w-5xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
-          <Link
-            href="/dashboard"
-            className="rounded-md focus-visible:outline-2 focus-visible:outline-ring"
-          >
-            <NutriSyncBrand size="sm" />
-          </Link>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Link
-              href="/dashboard"
-              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-[min(var(--radius-md),12px)] border border-border bg-background px-2.5 text-[0.8rem] font-medium whitespace-nowrap transition-all hover:bg-muted hover:text-foreground"
-            >
-              <ArrowLeft className="size-4" />
-              <span className="hidden sm:inline">Dashboard</span>
-            </Link>
-            <GdprExportButton />
-            <ThemeToggle />
-            <LogoutButton />
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-8 sm:px-6 lg:px-8">
-        {/* Account Header Summary */}
+    <AuthenticatedAppShell
+      pageTitle="Profile & GDPR"
+      pageSubtitle="Manage security, health profile settings, and data privacy controls."
+      userEmail={session.email}
+      onNavigate={handleGuardedNavigationClick}
+      contentMaxWidthClassName="max-w-5xl"
+      headerActions={<GdprExportButton />}
+    >
+      {/* Account Header Summary */}
         <section className="flex flex-col justify-between gap-3 rounded-2xl border border-border/80 bg-card p-6 shadow-sm sm:flex-row sm:items-center">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -85,13 +134,63 @@ export function ProfilePageClient({ session }: ProfilePageClientProps) {
 
         {/* Health Profile & Privacy Settings */}
         <HealthProfileSettingsForm
+          ref={healthProfileFormRef}
           consented={session.consented}
           hasHealthProfile={session.hasHealthProfile}
+          onDirtyStateChange={setIsHealthProfileDirty}
+          onGuardedLinkClick={handleGuardedNavigationClick}
         />
 
-        {/* Mandatory GDPR Consent Withdrawal & Account Deletion */}
-        <PrivacyAndAccountDeletionCard userEmail={session.email} />
-      </main>
-    </div>
+      {/* Mandatory GDPR Consent Withdrawal & Account Deletion */}
+      <PrivacyAndAccountDeletionCard userEmail={session.email} />
+
+      <Dialog
+        open={pendingNavigationHref !== null}
+        onOpenChange={(open) => {
+          if (!open && !isSavingBeforeLeave) {
+            setPendingNavigationHref(null)
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2.5 text-xl font-bold tracking-tight text-balance">
+              <AlertCircle className="size-4 text-amber-600 dark:text-amber-400" />
+              Unsaved Changes
+            </DialogTitle>
+            <DialogDescription className="text-left leading-relaxed">
+              You have unsaved changes to your health profile. Would you like to save them before
+              leaving this page?
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isSavingBeforeLeave}
+              onClick={handleStayOnPage}
+            >
+              Stay
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={isSavingBeforeLeave}
+              onClick={handleDiscardAndLeave}
+            >
+              Discard &amp; Leave
+            </Button>
+            <Button
+              type="button"
+              disabled={isSavingBeforeLeave}
+              onClick={() => void handleSaveAndLeave()}
+            >
+              {isSavingBeforeLeave && <Loader2 className="size-4 animate-spin" />}
+              Save &amp; Leave
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </AuthenticatedAppShell>
   )
 }

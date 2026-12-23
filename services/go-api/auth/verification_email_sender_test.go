@@ -100,3 +100,28 @@ func TestGmailSMTPVerificationEmailSenderValidationAndErrorPropagation(testingIn
 		testingInstance.Fatal("expected error when underlying SMTP send fails")
 	}
 }
+
+func TestVerificationSenderSupportsUnauthenticatedMailpitSTARTTLS(testingInstance *testing.T) {
+	testingInstance.Setenv("SMTP_AUTH", "false")
+	testingInstance.Setenv("SMTP_FROM", "noreply@nutrisync.local")
+	var capturedAuthentication smtp.Auth
+	emailSender := &GmailSMTPVerificationEmailSender{
+		smtpHost:           "mailpit",
+		smtpAddress:        "mailpit:1025",
+		applicationBaseURL: "https://localhost:3000",
+		sendMail: func(address string, authentication smtp.Auth, fromAddress string, recipients []string, message []byte) error {
+			capturedAuthentication = authentication
+			if address != "mailpit:1025" || fromAddress != "noreply@nutrisync.local" {
+				testingInstance.Fatalf("unexpected Mailpit delivery envelope: %s %s", address, fromAddress)
+			}
+			return nil
+		},
+	}
+
+	if sendError := emailSender.SendRegistrationVerificationEmail("student@example.com", "verify-token"); sendError != nil {
+		testingInstance.Fatalf("expected unauthenticated Mailpit delivery to succeed: %v", sendError)
+	}
+	if capturedAuthentication != nil {
+		testingInstance.Fatal("expected Mailpit SMTP delivery to omit authentication")
+	}
+}

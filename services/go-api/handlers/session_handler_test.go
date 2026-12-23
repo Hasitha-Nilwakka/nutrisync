@@ -28,6 +28,8 @@ type mockUserSessionRepository struct {
 	rotatedNewToken       *models.RefreshToken
 	revokedSessionID      string
 	activeSessionByID     *models.Session
+	touchedSessionID      string
+	touchedAt             time.Time
 	acceptedConsentUserID string
 	deletedUnconsentedID  string
 	deletedAccountUserID  string
@@ -90,6 +92,15 @@ func (mockRepo *mockUserSessionRepository) FindSessionByID(
 		return mockRepo.activeSessionByID, nil
 	}
 	return nil, nil
+}
+
+func (mockRepo *mockUserSessionRepository) TouchSessionActivity(ctx context.Context, sessionID string, activeAt time.Time) error {
+	mockRepo.touchedSessionID = sessionID
+	mockRepo.touchedAt = activeAt
+	if mockRepo.activeSessionByID != nil && mockRepo.activeSessionByID.ID == sessionID {
+		mockRepo.activeSessionByID.LastActivityAt = activeAt
+	}
+	return nil
 }
 
 func (mockRepo *mockUserSessionRepository) AcceptUserGDPRConsent(ctx context.Context, userID string) error {
@@ -291,6 +302,81 @@ func TestHandleUserLogoutRequestAndVerifyActiveSessionRequest(testingInstance *t
 
 	if mockRepo.revokedSessionID != sessionID {
 		testingInstance.Errorf("expected logout to revoke session %q, got %q", sessionID, mockRepo.revokedSessionID)
+	}
+}
+
+func TestSessionExpiresAfterFifteenMinutesOfInactivity(testingInstance *testing.T) {
+	jwtSecret := "test-idle-timeout-secret"
+	sessionID := "session-id-idle"
+	userID := "user-id-idle"
+	mockRepo := &mockUserSessionRepository{
+		activeSessionByID: &models.Session{
+			ID:             sessionID,
+			UserID:         userID,
+			LastActivityAt: time.Now().UTC().Add(-sessionInactivityTimeoutDuration - time.Second),
+			ExpiresAt:      time.Now().UTC().Add(time.Hour),
+		},
+	}
+	handler, _ := NewUserSessionHandler(mockRepo, jwtSecret, false)
+	accessToken, _ := auth.GenerateSignedAccessToken(userID, sessionID, jwtSecret, time.Hour)
+	request := httptest.NewRequest(http.MethodGet, "/api/auth/session", nil)
+	request.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: accessToken})
+	recorder := httptest.NewRecorder()
+
+	handler.HandleVerifyActiveSessionRequest(recorder, request)
+
+	if recorder.Code != http.StatusUnauthorized {
+		testingInstance.Fatalf("expected idle session to return 401, got %d", recorder.Code)
+	}
+	if mockRepo.touchedSessionID != "" {
+		testingInstance.Fatal("expected expired idle session not to update last activity")
+	}
+}
+
+func TestExpiredAccessTokenCanBeReplacedWithValidRefreshToken(testingInstance *testing.T) {
+	jwtSecret := "test-expired-access-refresh-secret"
+	rawSecret, secretHash, _ := auth.GenerateRefreshTokenSecretAndHash()
+	sessionID := "session-id-refresh-expired-access"
+	userID := "user-id-refresh-expired-access"
+	mockRepo := &mockUserSessionRepository{
+		storedRefreshToken: &models.RefreshToken{
+			ID:        "refresh-id-expired-access",
+			SessionID: sessionID,
+			TokenHash: secretHash,
+			ExpiresAt: time.Now().UTC().Add(time.Hour),
+			Session: models.Session{
+				ID:             sessionID,
+				UserID:         userID,
+				LastActivityAt: time.Now().UTC(),
+				ExpiresAt:      time.Now().UTC().Add(time.Hour),
+			},
+		},
+	}
+	handler, _ := NewUserSessionHandler(mockRepo, jwtSecret, false)
+	expiredAccessToken, _ := auth.GenerateSignedAccessToken(userID, sessionID, jwtSecret, time.Nanosecond)
+	time.Sleep(time.Millisecond)
+	request := httptest.NewRequest(http.MethodPost, "/api/auth/refresh", nil)
+	request.AddCookie(&http.Cookie{Name: auth.AccessTokenCookieName, Value: expiredAccessToken})
+	request.AddCookie(&http.Cookie{
+		Name:  auth.RefreshTokenCookieName,
+		Value: auth.FormatCompositeRefreshTokenCookieValue(mockRepo.storedRefreshToken.ID, rawSecret),
+	})
+	recorder := httptest.NewRecorder()
+
+	handler.HandleRefreshTokenRotationRequest(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		testingInstance.Fatalf("expected valid refresh token to issue a new access token, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var newAccessToken string
+	for _, cookie := range recorder.Result().Cookies() {
+		if cookie.Name == auth.AccessTokenCookieName {
+			newAccessToken = cookie.Value
+		}
+	}
+	claims, parseError := auth.VerifyAndParseAccessToken(newAccessToken, jwtSecret)
+	if parseError != nil || claims.Subject != userID || claims.SessionID != sessionID {
+		testingInstance.Fatalf("expected a valid replacement access token, got claims=%+v error=%v", claims, parseError)
 	}
 }
 

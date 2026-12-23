@@ -32,6 +32,8 @@ type smtpSendMailFunction func(address string, authentication smtp.Auth, fromAdd
 type GmailSMTPVerificationEmailSender struct {
 	emailUser          string
 	emailAppPassword   string
+	smtpHost           string
+	smtpAddress        string
 	applicationBaseURL string
 	sendMail           smtpSendMailFunction
 }
@@ -194,12 +196,16 @@ func (emailSender *GmailSMTPVerificationEmailSender) SendRegistrationVerificatio
 
 	senderEmailUser := ""
 	senderEmailPassword := ""
+	configuredSMTPHost := ""
+	configuredSMTPAddress := ""
 	applicationBaseURL := defaultApplicationBaseURL
 	sendMailFunction := smtp.SendMail
 
 	if emailSender != nil {
 		senderEmailUser = strings.TrimSpace(emailSender.emailUser)
 		senderEmailPassword = strings.TrimSpace(emailSender.emailAppPassword)
+		configuredSMTPHost = strings.TrimSpace(emailSender.smtpHost)
+		configuredSMTPAddress = strings.TrimSpace(emailSender.smtpAddress)
 		if strings.TrimSpace(emailSender.applicationBaseURL) != "" {
 			applicationBaseURL = strings.TrimRight(strings.TrimSpace(emailSender.applicationBaseURL), "/")
 		}
@@ -220,17 +226,29 @@ func (emailSender *GmailSMTPVerificationEmailSender) SendRegistrationVerificatio
 		}
 	}
 
-	if senderEmailUser == "" || senderEmailPassword == "" {
-		return errors.New("EMAIL_USER and EMAIL_APP_PASSWORD must be configured")
+	smtpConfiguration := resolveSMTPDeliveryConfiguration(
+		senderEmailUser,
+		senderEmailPassword,
+		configuredSMTPHost,
+		configuredSMTPAddress,
+	)
+	if smtpConfiguration.fromAddress == "" {
+		return errors.New("SMTP_FROM, SMTP_USERNAME, or EMAIL_USER must be configured")
+	}
+	var smtpAuthentication smtp.Auth
+	if smtpConfiguration.requiresAuth {
+		if smtpConfiguration.username == "" || smtpConfiguration.password == "" {
+			return errors.New("SMTP credentials must be configured when SMTP_AUTH is enabled")
+		}
+		smtpAuthentication = smtp.PlainAuth("", smtpConfiguration.username, smtpConfiguration.password, smtpConfiguration.host)
 	}
 
-	smtpAuthentication := smtp.PlainAuth("", senderEmailUser, senderEmailPassword, gmailSMTPHost)
-	emailMessageBytes := BuildRegistrationVerificationEmailMessage(senderEmailUser, recipientEmailAddress, applicationBaseURL, verificationToken)
+	emailMessageBytes := BuildRegistrationVerificationEmailMessage(smtpConfiguration.fromAddress, recipientEmailAddress, applicationBaseURL, verificationToken)
 
 	return sendMailFunction(
-		gmailSMTPAddress,
+		smtpConfiguration.address,
 		smtpAuthentication,
-		senderEmailUser,
+		smtpConfiguration.fromAddress,
 		[]string{recipientEmailAddress},
 		emailMessageBytes,
 	)

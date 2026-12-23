@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Mexican cuisine">
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="#EAF6F1"/>
+  <path d="M14 22h36l-8 22H22Z" fill="#F2B84B"/>
+  <path d="M14 22c6 6 30 6 36 0l-6 10H20Z" fill="#E8925A"/>
+  <path d="M20 26c3 4 7 6 12 6s9-2 12-6c-3 4-7 6-12 6s-9-2-12-6Z" fill="#43B047"/>
+  <circle cx="26" cy="28" r="1.8" fill="#E8925A"/>
+  <circle cx="38" cy="28" r="1.8" fill="#E8925A"/>
+</svg>
